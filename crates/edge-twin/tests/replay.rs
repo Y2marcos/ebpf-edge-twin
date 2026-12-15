@@ -1,4 +1,4 @@
-use edge_common::synth::{Incident, Synth, SynthConfig, Rng};
+use edge_common::synth::{Incident, Rng, Synth, SynthConfig};
 use edge_common::{EventKey, StoredEvent};
 use edge_twin::*;
 
@@ -198,4 +198,59 @@ fn unordered_logs_are_refused() {
     log.push(StoredEvent { epoch: 1, ev: e }).unwrap();
     e.timestamp_ns = 9;
     assert!(log.push(StoredEvent { epoch: 1, ev: e }).is_err());
+}
+
+#[test]
+fn learned_baselines_catch_what_fixed_limits_miss() {
+    // 30 s at 10k events/s: long enough for every baseline to warm up.
+    let (log, _snaps, twin) = build(300_000, 30, SnapshotPolicy::default());
+    let inc = Incident::spread_over(30_000_000_000);
+    let start = SynthConfig::default().start_ns;
+    let mut s = TwinState::default();
+    let mut alerts = Vec::new();
+    log.visit(0..log.len(), &mut |e| twin.apply_into(&mut s, e, &mut alerts)).unwrap();
+    let first = |tag: &str, subject: &str| {
+        alerts
+            .iter()
+            .find(|a| a.kind.tag() == tag && a.kind.subject().starts_with(subject))
+            .map(|a| a.key.timestamp_ns - start)
+    };
+    let at = |ns: u64| ns as f64 / 1e9;
+
+    // Overheating: the learned baseline (85 degC +- 1) fires about a second
+    // after the fault starts, well before the DBC limit of 110 degC.
+    let anomaly = first("signal_anomaly", "EngineData.CoolantTemp").expect("coolant anomaly");
+    let limit = first("signal_out_of_range", "EngineData.CoolantTemp").expect("coolant limit");
+    assert!(anomaly > inc.overheat_at_ns && anomaly < inc.overheat_at_ns + 1_500_000_000, "{}", at(anomaly));
+    assert!(limit > anomaly + 1_000_000_000, "anomaly {} limit {}", at(anomaly), at(limit));
+
+    // Spoofed engine frames: the id floods and its rpm jumps off the baseline.
+    let flood = first("can_rate", "0x123 high").expect("flood");
+    assert!(flood >= inc.spoof_at_ns && flood < inc.spoof_at_ns + inc.spoof_ns, "{}", at(flood));
+    let rpm = first("signal_anomaly", "EngineData.EngineSpeed").expect("rpm anomaly");
+    assert!(rpm >= inc.spoof_at_ns && rpm < inc.spoof_at_ns + 100_000_000, "{}", at(rpm));
+
+    // Wheel speeds go silent: flagged at the end of the first silent bucket.
+    let silent = first("can_rate", "0x1A0 low").expect("silence");
+    assert!(silent > inc.silence_at_ns && silent <= inc.silence_at_ns + 2_000_000_000, "{}", at(silent));
+
+    // 400 drops in 40 ms against a background of ~5/s.
+    let spike = first("drop_spike", "if 2").expect("drop spike");
+    assert!(spike >= inc.drop_burst_at_ns && spike < inc.drop_burst_at_ns + 10_000_000, "{}", at(spike));
+
+    // Nothing else: steady traffic and the random ids raise no anomalies,
+    // and each incident is reported once.
+    let learned = ["signal_anomaly", "can_rate", "drop_spike"];
+    let mut seen: Vec<_> =
+        alerts.iter().filter(|a| learned.contains(&a.kind.tag())).map(|a| a.kind.subject()).collect();
+    seen.sort();
+    let noise: Vec<_> = seen
+        .iter()
+        .filter(|s| {
+            !["EngineData.CoolantTemp", "EngineData.EngineSpeed", "0x123 high", "0x1A0 low", "if 2"]
+                .contains(&s.as_str())
+        })
+        .collect();
+    assert!(noise.is_empty(), "{noise:?}");
+    assert_eq!(seen, ["0x123 high", "0x1A0 low", "EngineData.CoolantTemp", "EngineData.EngineSpeed", "if 2"]);
 }

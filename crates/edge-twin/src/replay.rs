@@ -51,7 +51,9 @@ pub trait SnapshotSink {
 // ---------------------------------------------------------------------------
 // Snapshot encoding
 
-const SNAP_MAGIC: &[u8; 4] = b"TWS1";
+/// Bumped whenever [`TwinState`] changes shape; stores discard snapshots with
+/// another magic and rebuild them from the log.
+pub const SNAP_MAGIC: &[u8; 4] = b"TWS2";
 
 /// `magic | fnv1a(body) u64 LE | postcard(state)`.
 pub fn encode_snapshot(state: &TwinState) -> Vec<u8> {
@@ -114,7 +116,17 @@ impl SnapshotBuilder {
     }
 
     pub fn push(&mut self, e: &StoredEvent, sink: &mut dyn SnapshotSink) -> Result<bool, ReplayError> {
-        self.twin.apply(&mut self.state, e);
+        self.push_collect(e, sink, &mut Vec::new())
+    }
+
+    /// [`SnapshotBuilder::push`], also handing the alerts the event raised to `out`.
+    pub fn push_collect(
+        &mut self,
+        e: &StoredEvent,
+        sink: &mut dyn SnapshotSink,
+        out: &mut Vec<Alert>,
+    ) -> Result<bool, ReplayError> {
+        self.twin.apply_into(&mut self.state, e, out);
         let k = e.key();
         let due_count = self.state.applied - self.last_snap_index >= self.policy.every_events;
         let due_time = match self.last_snap_key {

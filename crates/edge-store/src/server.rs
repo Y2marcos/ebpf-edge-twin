@@ -101,7 +101,13 @@ impl Latency {
     fn summary(&self) -> LatencySummary {
         let mut v: Vec<i64> = self.samples.iter().copied().collect();
         v.sort_unstable();
-        let pct = |p: f64| if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * p) as usize] as f64 / 1e6 };
+        let pct = |p: f64| {
+            if v.is_empty() {
+                0.0
+            } else {
+                v[((v.len() - 1) as f64 * p) as usize] as f64 / 1e6
+            }
+        };
         LatencySummary { samples: v.len(), p50_ms: pct(0.5), p99_ms: pct(0.99), max_ms: pct(1.0) }
     }
 }
@@ -137,7 +143,14 @@ impl Store {
                 parts.insert(id, Arc::new(Mutex::new(Part { p, last_ingest: Instant::now() })));
             }
         }
-        Ok(Self { root, cfg, parts: Mutex::new(parts), latency: Mutex::default(), tokens: None, counters: Counters::default() })
+        Ok(Self {
+            root,
+            cfg,
+            parts: Mutex::new(parts),
+            latency: Mutex::default(),
+            tokens: None,
+            counters: Counters::default(),
+        })
     }
 
     /// Require signed batches from these gateways only.
@@ -154,7 +167,8 @@ impl Store {
         if !create {
             return Ok(None);
         }
-        let p = Arc::new(Mutex::new(Part { p: Partition::open(&self.root, gw, &self.cfg)?, last_ingest: Instant::now() }));
+        let p =
+            Arc::new(Mutex::new(Part { p: Partition::open(&self.root, gw, &self.cfg)?, last_ingest: Instant::now() }));
         parts.insert(gw, p.clone());
         Ok(Some(p))
     }
@@ -239,6 +253,7 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/api/rules", get(|State(s): State<AppState>| async move { Json(s.rules().clone()) }))
         .route("/api/syscalls/{arch}", get(syscall_table))
         .route("/api/gateways", get(gateways))
+        .route("/api/fleet", get(fleet))
         .route("/api/gateways/{gw}/state", get(state_at))
         .route("/api/gateways/{gw}/timeline", get(timeline))
         .route("/api/gateways/{gw}/events", get(events))
@@ -288,7 +303,9 @@ async fn ws_ingest(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response 
 
 async fn ingest_loop(mut socket: WebSocket, s: AppState) {
     while let Some(Ok(msg)) = socket.recv().await {
-        let Message::Binary(bytes) = msg else { continue };
+        let Message::Binary(bytes) = msg else {
+            continue;
+        };
         let s2 = s.clone();
         let res = tokio::task::spawn_blocking(move || s2.ingest_bytes(&bytes)).await;
         let reply = match res {
@@ -342,7 +359,12 @@ async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
             }
         };
         let one = |v: u64| vec![(String::new(), v as f64)];
-        metric("edge_store_batches_total", "counter", "Batches applied or acknowledged as retransmissions.", &one(c.batches_ok.load(Ordering::Relaxed)));
+        metric(
+            "edge_store_batches_total",
+            "counter",
+            "Batches applied or acknowledged as retransmissions.",
+            &one(c.batches_ok.load(Ordering::Relaxed)),
+        );
         metric(
             "edge_store_rejected_batches_total",
             "counter",
@@ -352,8 +374,18 @@ async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
                 ("{reason=\"decode\"}".into(), c.rejected_decode.load(Ordering::Relaxed) as f64),
             ],
         );
-        metric("edge_store_out_of_order_batches_total", "counter", "Batches deferred until their predecessor arrived.", &one(c.out_of_order.load(Ordering::Relaxed)));
-        metric("edge_store_ingest_bytes_total", "counter", "Bytes received from agents.", &one(c.bytes_in.load(Ordering::Relaxed)));
+        metric(
+            "edge_store_out_of_order_batches_total",
+            "counter",
+            "Batches deferred until their predecessor arrived.",
+            &one(c.out_of_order.load(Ordering::Relaxed)),
+        );
+        metric(
+            "edge_store_ingest_bytes_total",
+            "counter",
+            "Bytes received from agents.",
+            &one(c.bytes_in.load(Ordering::Relaxed)),
+        );
         let l = s.latency.lock().unwrap().summary();
         metric(
             "edge_store_sync_latency_seconds",
@@ -372,7 +404,8 @@ async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
             let p = p.lock().unwrap();
             let (m, head) = (&p.p.meta, p.p.head());
             let lbl = format!("{{gateway=\"{id:016x}\"}}");
-            let last_wall = head.last_key.map_or(0.0, |k| (k.timestamp_ns as i128 + m.mono_to_wall_ns as i128) as f64 / 1e9);
+            let last_wall =
+                head.last_key.map_or(0.0, |k| (k.timestamp_ns as i128 + m.mono_to_wall_ns as i128) as f64 / 1e9);
             for (name, v) in [
                 ("edge_gateway_events_total", p.p.log.len() as f64),
                 ("edge_gateway_reorder_pending", p.p.pending() as f64),
@@ -521,6 +554,10 @@ struct Timeline {
     points: Vec<TimelinePoint>,
     /// Recent alerts at the head (index lets the UI jump straight to them).
     alerts: Vec<edge_twin::Alert>,
+    /// Every alert raised over the log (newest `MAX_TIMELINE_MARKS`), for
+    /// marking the whole timeline.
+    marks: Vec<edge_twin::Alert>,
+    marks_total: u64,
     /// Gateway CPU architecture, for naming syscall numbers (`/api/syscalls/{arch}`).
     arch: &'static str,
 }
@@ -551,11 +588,201 @@ async fn timeline(State(s): State<AppState>, Path(gw): Path<String>) -> Result<J
             last: p.log.last_key(),
             points,
             alerts: head.derived.alerts.iter().cloned().collect(),
+            marks: {
+                let m = p.marks();
+                m.iter().skip(m.len().saturating_sub(MAX_TIMELINE_MARKS)).cloned().collect()
+            },
+            marks_total: p.marks_total(),
             arch: edge_twin::arch_name(head.arch),
         })
     })
     .await?;
     Ok(Json(t))
+}
+
+const MAX_TIMELINE_MARKS: usize = 2_000;
+
+/// A gateway that sent nothing for this long is stale, then offline.
+const STALE_AFTER_S: f64 = 10.0;
+const OFFLINE_AFTER_S: f64 = 60.0;
+
+#[derive(Serialize)]
+struct FleetDrops {
+    ifindex: u32,
+    total: u64,
+    /// Most frequent `enum skb_drop_reason` and its count.
+    top_reason: Option<(u32, u64)>,
+    /// Usual drops per second learned by the anomaly detector, if any.
+    usual_per_s: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct FleetGateway {
+    id: String,
+    arch: &'static str,
+    /// ok, degraded (data is being lost), stale or offline (nothing arriving).
+    health: &'static str,
+    /// Why health is not ok.
+    issues: Vec<String>,
+    /// Conditions the twin currently flags (signals, CAN ids, interfaces).
+    active: Vec<String>,
+    events: u64,
+    events_per_s: f64,
+    /// Events per second over the last 60 s, oldest first.
+    rate_history: Vec<u64>,
+    /// Seconds since the last batch arrived (store clock).
+    last_seen_s: Option<f64>,
+    epoch: u32,
+    kernel_lost: u64,
+    shed: u64,
+    wal_dropped: u64,
+    late_events: u64,
+    duplicate_batches: u64,
+    out_of_order_batches: u64,
+    unexplained_gaps: u64,
+    drops: Vec<FleetDrops>,
+    alerts_total: u64,
+    last_alert: Option<edge_twin::Alert>,
+}
+
+/// Health and loss counters of every gateway, for the fleet view.
+async fn fleet(State(s): State<AppState>) -> Result<Json<Vec<FleetGateway>>, ApiError> {
+    let out = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let now = wall_ns();
+        let parts: Vec<_> = s.parts.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
+        let mut out = Vec::new();
+        for (id, part) in parts {
+            let part = part.lock().unwrap();
+            let p = &part.p;
+            let head = p.head();
+            let d = &head.derived;
+            let seen_ns = if p.last_ingest_wall_ns != 0 {
+                Some(p.last_ingest_wall_ns)
+            } else {
+                p.log.last_key().map(|k| (k.timestamp_ns as i64 + p.meta.mono_to_wall_ns) as u64)
+            };
+            let last_seen_s = seen_ns.map(|t| now.saturating_sub(t) as f64 / 1e9);
+            let rate_history = p.ingest_rate(now, 60);
+            let events_per_s = rate_history.iter().rev().take(10).sum::<u64>() as f64 / 10.0;
+            let unexplained_gaps = head.seq.missing().saturating_sub(head.edge.explained_gaps());
+
+            let mut issues = Vec::new();
+            let n = |v: u64| fmt_count(v);
+            if head.edge.kernel_lost > 0 {
+                issues.push(format!("kernel ring buffer lost {} events this run", n(head.edge.kernel_lost)));
+            }
+            if head.edge.shed > 0 {
+                issues.push(format!("agent shed {} low-priority events under load", n(head.edge.shed)));
+            }
+            if head.edge.wal_dropped > 0 {
+                issues.push(format!("WAL full: {} events dropped while offline", n(head.edge.wal_dropped)));
+            }
+            if unexplained_gaps > 0 {
+                issues.push(format!("{} sequence ids missing without explanation", n(unexplained_gaps)));
+            }
+            let health = match last_seen_s {
+                None => "offline",
+                Some(a) if a > OFFLINE_AFTER_S => "offline",
+                Some(a) if a > STALE_AFTER_S => "stale",
+                _ if !issues.is_empty() => "degraded",
+                _ => "ok",
+            };
+            if let Some(a) = last_seen_s.filter(|&a| a > STALE_AFTER_S) {
+                issues.insert(0, format!("no data for {}", fmt_age(a)));
+            } else if last_seen_s.is_none() {
+                issues.insert(0, "no data since the store started".into());
+            }
+
+            let mut active = Vec::new();
+            active.extend(d.signals_out_of_range.iter().map(|s| format!("{s} out of range")));
+            active.extend(d.signals_anomalous.iter().map(|s| format!("{s} anomalous")));
+            active.extend(d.can_timed_out.iter().map(|k| format!("CAN {} silent", can_key_name(*k))));
+            for (k, r) in &d.can_rates {
+                if r.high {
+                    active.push(format!("CAN {} flooding", can_key_name(*k)));
+                }
+                if r.low {
+                    active.push(format!("CAN {} quiet", can_key_name(*k)));
+                }
+            }
+            for (ifx, r) in &d.drop_rates {
+                if r.high || d.drop_burst_active.contains(ifx) {
+                    active.push(format!("drop burst on if {ifx}"));
+                }
+            }
+            active.dedup();
+
+            let drops = head
+                .drops
+                .iter()
+                .map(|(&ifindex, c)| FleetDrops {
+                    ifindex,
+                    total: c.total,
+                    top_reason: c.by_reason.iter().max_by_key(|(_, &n)| n).map(|(&r, &n)| (r, n)),
+                    usual_per_s: s
+                        .rules()
+                        .anomaly
+                        .and_then(|a| Some(a.rate_window_ns as f64 / 1e9).filter(|w| *w > 0.0))
+                        .and_then(|w| d.drop_rates.get(&ifindex).filter(|r| r.stats.n > 0).map(|r| r.stats.mean / w)),
+                })
+                .collect();
+            out.push(FleetGateway {
+                id: format!("{id:016x}"),
+                arch: edge_twin::arch_name(head.arch),
+                health,
+                issues,
+                active,
+                events: p.log.len(),
+                events_per_s,
+                rate_history,
+                last_seen_s,
+                epoch: p.meta.epoch,
+                kernel_lost: head.edge.kernel_lost,
+                shed: head.edge.shed,
+                wal_dropped: head.edge.wal_dropped,
+                late_events: p.meta.late_events,
+                duplicate_batches: p.meta.duplicate_batches,
+                out_of_order_batches: p.meta.out_of_order_batches,
+                unexplained_gaps,
+                drops,
+                alerts_total: p.marks_total(),
+                last_alert: p.marks().back().cloned(),
+            });
+        }
+        Ok(out)
+    })
+    .await??;
+    Ok(Json(out))
+}
+
+fn can_key_name(k: u32) -> String {
+    if k & 0x8000_0000 != 0 {
+        format!("0x{:08X}", k & 0x1FFF_FFFF)
+    } else {
+        format!("0x{k:03X}")
+    }
+}
+
+fn fmt_count(v: u64) -> String {
+    let s = v.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn fmt_age(s: f64) -> String {
+    if s < 120.0 {
+        format!("{s:.0} s")
+    } else if s < 7_200.0 {
+        format!("{:.0} min", s / 60.0)
+    } else {
+        format!("{:.1} h", s / 3_600.0)
+    }
 }
 
 #[derive(Deserialize)]

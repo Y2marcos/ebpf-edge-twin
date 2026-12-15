@@ -148,9 +148,75 @@ pub struct Derived {
     pub drop_windows: BTreeMap<u32, VecDeque<u64>>,
     pub drop_burst_active: BTreeSet<u32>,
     pub signals_out_of_range: BTreeSet<String>,
+    /// Out-of-range signal -> kernel time since which it has been back inside.
+    pub range_normal_since: BTreeMap<String, u64>,
     pub can_timed_out: BTreeSet<u32>,
     pub reported_missing: u64,
     pub reported_kernel_lost: u64,
+    /// "Message.Signal" -> learned mean and spread of its value.
+    pub signal_stats: BTreeMap<String, SignalStats>,
+    /// Signals currently flagged by the learned-baseline detector.
+    pub signals_anomalous: BTreeSet<String>,
+    /// Rate bucket (kernel time / window) currently being counted.
+    pub rate_bucket: Option<u64>,
+    /// First bucket of the epoch (partial, never learned).
+    pub rate_first_bucket: u64,
+    /// CAN key -> frames per bucket.
+    pub can_rates: BTreeMap<u32, RateStats>,
+    /// ifindex -> kernel drops per bucket.
+    pub drop_rates: BTreeMap<u32, RateStats>,
+}
+
+/// Exponentially weighted mean and variance. A plain running mean for the
+/// first `memory` samples, then an EWMA over about the last `memory` samples.
+/// Only IEEE-754 add, multiply, divide and square root are used, so every
+/// platform computes bit-identical values.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunningStats {
+    pub n: u64,
+    pub mean: f64,
+    pub var: f64,
+}
+
+impl RunningStats {
+    pub fn update(&mut self, x: f64, memory: u64) {
+        self.n += 1;
+        let a = 1.0 / self.n.min(memory.max(1)) as f64;
+        let d = x - self.mean;
+        self.mean += a * d;
+        self.var = (1.0 - a) * (self.var + a * d * d);
+    }
+
+    pub fn std(&self) -> f64 {
+        self.var.sqrt()
+    }
+}
+
+/// What a signal's values normally look like.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignalStats {
+    pub stats: RunningStats,
+    /// Kernel time of the first sample learned in this epoch (0 = none yet).
+    pub since_ns: u64,
+    /// Learned long enough to be judged.
+    pub warm: bool,
+    /// While flagged: kernel time since which every sample was normal.
+    pub normal_since_ns: u64,
+}
+
+/// Events per fixed kernel-time bucket for one CAN id or interface.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RateStats {
+    /// Learned per-bucket count.
+    pub stats: RunningStats,
+    /// Count in the current bucket.
+    pub count: u64,
+    /// Current bucket must not be learned (partial, or anomalous).
+    pub skip: bool,
+    /// A high-rate alert is active (re-armed once a bucket ends normal).
+    pub high: bool,
+    /// A low-rate alert is active (re-armed once a bucket ends normal).
+    pub low: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,6 +245,14 @@ pub enum AlertKind {
     SequenceGap { missing: u64, explained: u64 },
     /// The kernel ring buffer overflowed (reserve failures).
     KernelLoss { lost: u64 },
+    /// A signal moved far from the mean learned for it on this gateway, even
+    /// if it is still inside its DBC range.
+    SignalAnomaly { signal: String, value: f64, mean: f64, std: f64 },
+    /// A CAN id sent far more frames than usual in one bucket (flooding or
+    /// injection, `high`) or far fewer (silence).
+    CanRate { can_key: u32, frames: u64, expected: f64, window_ns: u64, high: bool },
+    /// Kernel drops on an interface far above the rate learned for it.
+    DropSpike { ifindex: u32, drops: u64, expected: f64, window_ns: u64 },
 }
 
 impl AlertKind {
@@ -191,6 +265,9 @@ impl AlertKind {
             AlertKind::CanTimeout { .. } => "can_timeout",
             AlertKind::SequenceGap { .. } => "sequence_gap",
             AlertKind::KernelLoss { .. } => "kernel_loss",
+            AlertKind::SignalAnomaly { .. } => "signal_anomaly",
+            AlertKind::CanRate { .. } => "can_rate",
+            AlertKind::DropSpike { .. } => "drop_spike",
         }
     }
 
@@ -204,6 +281,11 @@ impl AlertKind {
             AlertKind::CanTimeout { can_key, .. } => format!("0x{can_key:X}"),
             AlertKind::SequenceGap { .. } => "seq".into(),
             AlertKind::KernelLoss { .. } => "ringbuf".into(),
+            AlertKind::SignalAnomaly { signal, .. } => signal.clone(),
+            AlertKind::CanRate { can_key, high, .. } => {
+                format!("0x{can_key:X} {}", if *high { "high" } else { "low" })
+            }
+            AlertKind::DropSpike { ifindex, .. } => format!("if {ifindex}"),
         }
     }
 }
@@ -247,5 +329,24 @@ mod tests {
         t.observe(13);
         t.observe(14);
         assert_eq!(t.missing(), 0);
+    }
+
+    #[test]
+    fn running_stats_match_the_textbook_until_memory_is_full() {
+        let mut r = RunningStats::default();
+        for x in [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0] {
+            r.update(x, 1_000);
+        }
+        assert_eq!(r.mean, 5.0);
+        assert!((r.std() - 2.0).abs() < 1e-12, "{}", r.std());
+        // After `memory` samples it forgets: the mean follows a level shift.
+        let mut r = RunningStats::default();
+        for _ in 0..100 {
+            r.update(0.0, 10);
+        }
+        for _ in 0..100 {
+            r.update(10.0, 10);
+        }
+        assert!(r.mean > 9.9);
     }
 }

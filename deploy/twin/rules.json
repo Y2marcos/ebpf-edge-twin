@@ -2,6 +2,7 @@
   "drop_burst": { "window_ns": 1000000000, "max_drops": 100 },
   "use_dbc_ranges": true,
   "signal_hysteresis": 0.05,
+  "signal_rearm_ns": 1000000000,
   "signal_limits": {
     "EngineData.EngineSpeed": { "min": 0, "max": 6500 }
   },
@@ -9,5 +10,19 @@
   "ignore_syscalls": [],
   "seq_gap_threshold": 1,
   "kernel_loss_threshold": 1,
-  "max_alerts": 256
+  "max_alerts": 256,
+  "anomaly": {
+    "signal_z": 6.0,
+    "signal_warmup": 500,
+    "signal_warmup_ns": 10000000000,
+    "signal_memory": 100000,
+    "min_std_fraction": 0.01,
+    "rate_window_ns": 1000000000,
+    "rate_warmup": 3,
+    "rate_memory": 60,
+    "can_rate_factor": 2.0,
+    "can_min_frames": 50.0,
+    "drop_z": 6.0,
+    "drop_min": 20
+  }
 }

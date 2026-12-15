@@ -22,7 +22,7 @@
   .stat { color: var(--muted); }
   .stat b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
   main { padding: 12px 16px 32px; }
-  #tl { width: 100%; height: 120px; display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: crosshair; }
+  #tl { width: 100%; height: 150px; display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: crosshair; }
   .controls { display: flex; gap: 6px; align-items: center; margin: 8px 0 4px; flex-wrap: wrap; }
   #slider { flex: 1; min-width: 200px; accent-color: var(--accent); }
   .readout { font-variant-numeric: tabular-nums; color: var(--muted); margin-bottom: 12px; }
@@ -47,11 +47,52 @@
   textarea { width: 100%; height: 200px; }
   .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
   .wide { grid-column: 1 / -1; }
+  nav { display: flex; gap: 4px; }
+  nav button { padding: 3px 12px; }
+  .view[hidden] { display: none; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); margin: 6px 0 2px; font-size: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .sw.hollow { background: transparent !important; border: 2px solid; transform: rotate(45deg); width: 8px; height: 8px; border-radius: 1px; }
+  #tip { position: fixed; pointer-events: none; background: #0b0d11; border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; font-size: 12px; max-width: 360px; z-index: 10; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+  #tip b { display: block; margin-bottom: 2px; }
+  .tlwrap { position: relative; }
+  /* fleet */
+  .fleet-sum { color: var(--muted); margin: 2px 0 12px; }
+  .fleet-sum b { color: var(--text); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; align-items: start; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 6px; padding: 10px 12px; cursor: pointer; }
+  .card:hover { border-color: var(--accent); }
+  .card.ok { border-left-color: var(--ok); } .card.degraded { border-left-color: var(--alert); }
+  .card.stale { border-left-color: #b0894a; } .card.offline { border-left-color: var(--drop); }
+  .card h3 { margin: 0; font-size: 13px; font-weight: 600; display: flex; gap: 8px; align-items: center; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .badge.ok { background: rgba(89,195,140,.15); color: var(--ok); } .badge.degraded { background: rgba(242,184,75,.15); color: var(--alert); }
+  .badge.stale { background: rgba(176,137,74,.18); color: #d0a860; } .badge.offline { background: rgba(224,102,79,.15); color: var(--drop); }
+  .card .meta { color: var(--muted); font-size: 12px; margin: 2px 0 8px; }
+  .card .rate { display: flex; align-items: flex-end; gap: 10px; margin-bottom: 8px; }
+  .card .rate b { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .card canvas { flex: 1; height: 34px; min-width: 0; }
+  .kv { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px 8px; font-variant-numeric: tabular-nums; margin-bottom: 8px; }
+  .kv div { color: var(--muted); font-size: 11px; white-space: nowrap; } .kv div b { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
+  .kv div b.bad { color: var(--drop); }
+  .card ul { margin: 4px 0 0; padding-left: 16px; } .card li { margin: 1px 0; }
+  .card .sub { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; margin-top: 6px; }
+  /* counterfactual */
+  .cf-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+  .cf-col h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+  .cf-col canvas { width: 100%; height: 70px; display: block; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; margin-bottom: 6px; }
+  tr.gone td { background: rgba(224,102,79,.10); } tr.new td { background: rgba(89,195,140,.10); }
+  tr.gone td:first-child { box-shadow: inset 3px 0 var(--drop); } tr.new td:first-child { box-shadow: inset 3px 0 var(--ok); }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; }
+  .presets button { font-size: 12px; padding: 2px 8px; }
+  @media (max-width: 900px) { .cf-cols { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <header>
   <h1>Gateway twin</h1>
+  <nav><button id="tab-fleet" data-view="fleet">Fleet</button><button id="tab-twin" data-view="twin" class="on">Twin</button></nav>
   <label class="stat">Gateway <select id="gw"></select></label>
   <span class="stat">events <b id="m-events">-</b></span>
   <span class="stat">in reorder window <b id="m-pending">-</b></span>
@@ -60,8 +101,14 @@
   <span class="stat">late <b id="m-late">-</b></span>
   <span class="stat">sync p99 <b id="m-sync">-</b></span>
 </header>
-<main>
-  <canvas id="tl"></canvas>
+<div id="tip" hidden></div>
+<main id="view-fleet" class="view" hidden>
+  <div class="fleet-sum" id="fleet-sum">Loading gateways…</div>
+  <div class="cards" id="cards"></div>
+</main>
+<main id="view-twin" class="view">
+  <div class="tlwrap"><canvas id="tl"></canvas></div>
+  <div class="legend" id="legend"></div>
   <div class="controls">
     <button data-step="-10000">-10k</button><button data-step="-100">-100</button><button data-step="-1">-1</button>
     <input id="slider" type="range" min="0" max="0" value="0">
@@ -80,13 +127,20 @@
     <section class="wide">
       <h2>Counterfactual replay</h2>
       <div class="row">Replay events <input id="cf-from" type="number" min="0" style="width:120px"> to <input id="cf-to" type="number" min="0" style="width:120px">
-        with warm-up <input id="cf-warm" type="number" min="0" value="10000" style="width:100px"> events under the rules below.
+        with warm-up <input id="cf-warm" type="number" min="0" value="10000" style="width:100px"> events, under production rules and the edited rules below, side by side.
         <button id="cf-run">Run</button> <span id="cf-status" class="stat"></span></div>
+      <div class="row presets"><span class="stat">Try:</span>
+        <button data-preset="execve">Allow execve</button>
+        <button data-preset="coolant">Coolant limit 95 degC</button>
+        <button data-preset="burst">Drop burst at 1,000/s</button>
+        <button data-preset="nolearn">Turn off learned anomalies</button>
+        <button data-preset="reset">Reset to production</button></div>
       <textarea id="cf-rules" class="mono" spellcheck="false"></textarea>
-      <div class="grid" style="margin-top:8px">
-        <div><h2>Only with production rules</h2><div id="cf-base" class="scroll"></div></div>
-        <div><h2>Only with edited rules</h2><div id="cf-cand" class="scroll"></div></div>
+      <div class="cf-cols" id="cf-out" hidden>
+        <div class="cf-col"><h3>Production rules <span class="stat" id="cf-base-n"></span></h3><canvas id="cf-tl-base"></canvas><div id="cf-base" class="scroll"></div></div>
+        <div class="cf-col"><h3>Edited rules <span class="stat" id="cf-cand-n"></span></h3><canvas id="cf-tl-cand"></canvas><div id="cf-cand" class="scroll"></div></div>
       </div>
+      <div id="cf-sum" style="margin-top:10px"></div>
     </section>
   </div>
 </main>
@@ -95,6 +149,7 @@ const $ = (id) => document.getElementById(id);
 const KIND = {1: "CAN", 2: "drop", 3: "syscall", 4: "agent stats"};
 let gw = null, len = 0, timeline = null, cursor = 0, live = true, busy = false, pendingSeek = null, monoToWall = 0;
 let SYS = {}, sysArch = null; // syscall number -> name for the gateway's architecture
+let tlHits = [], view = "twin", cfRep = null, cfHits = {base: [], cand: []}, cfHover = null;
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const fmtN = (n) => Number(n).toLocaleString();
@@ -124,13 +179,65 @@ function alertText(a) {
     case "CanTimeout": return ["CAN id silent", `${canKey(v.can_key)} silent ${(v.silent_ns / 1e6).toFixed(0)} ms`];
     case "SequenceGap": return ["Missing sequence ids", `${v.missing} events shed or lost after the kernel`];
     case "KernelLoss": return ["Kernel ring buffer full", `${fmtN(v.lost)} events could not be reserved`];
+    case "SignalAnomaly": return ["Signal anomaly", `${esc(v.signal)} = ${num(v.value)}, usually ${num(v.mean)} ± ${num(v.std)} (${num(Math.abs(v.value - v.mean) / v.std)} σ)`];
+    case "CanRate": return [v.high ? "CAN id flooding" : "CAN id quiet", `${canKey(v.can_key)}: ${fmtN(v.frames)} frames in ${(v.window_ns / 1e9).toFixed(1)} s, usually ${fmtN(Math.round(v.expected))}`];
+    case "DropSpike": return ["Drop spike", `if ${v.ifindex}: ${fmtN(v.drops)} drops in ${(v.window_ns / 1e9).toFixed(1)} s, usually ${num(v.expected)}`];
   }
   return [t, ""];
+}
+const num = (x) => Math.abs(x) >= 100 ? Math.round(x).toLocaleString() : Number(x.toFixed(Math.abs(x) >= 10 ? 1 : 2)).toString();
+// Timeline lanes. Fixed-limit rules draw as bars, learned-baseline anomalies as diamonds.
+const LANES = [
+  {name: "Security", color: "#e5484d", tags: {Syscall: 0, ConnectDenied: 0}},
+  {name: "Signals", color: "#f2b84b", tags: {SignalOutOfRange: 0, SignalAnomaly: 1}},
+  {name: "CAN bus", color: "#a58bff", tags: {CanTimeout: 0, CanRate: 1}},
+  {name: "Drops", color: "#3fc1c9", tags: {DropBurst: 0, DropSpike: 1}},
+  {name: "Data loss", color: "#d16ba5", tags: {SequenceGap: 0, KernelLoss: 0}},
+];
+const laneOf = (a) => { const t = Object.keys(a.kind)[0]; const i = LANES.findIndex((l) => t in l.tags); return [Math.max(0, i), i >= 0 ? LANES[i].tags[t] : 0]; };
+const LANE_H = 13, LANE_TOP = 6, GUTTER = 66;
+
+/** Draw alert markers in lanes on a 2D context; returns hit boxes for tooltips. */
+function drawMarks(g, list, x, top, laneH = LANE_H) {
+  const hits = [];
+  for (const a of list) {
+    const [lane, learned] = laneOf(a), cx = x(a.index), cy = top + lane * laneH + laneH / 2;
+    g.fillStyle = g.strokeStyle = LANES[lane].color;
+    if (learned) {
+      g.beginPath(); g.moveTo(cx, cy - 4.5); g.lineTo(cx + 4.5, cy); g.lineTo(cx, cy + 4.5); g.lineTo(cx - 4.5, cy); g.closePath();
+      g.lineWidth = 1.5; g.fillStyle = "#0f1115"; g.fill(); g.stroke();
+    } else {
+      g.fillRect(cx - 1.5, cy - 4.5, 3, 9);
+    }
+    hits.push({x: cx, y: cy, a});
+  }
+  return hits;
+}
+function laneLabels(g, w, top, laneH = LANE_H) {
+  g.font = "10px ui-sans-serif, system-ui"; g.textAlign = "right"; g.textBaseline = "middle";
+  LANES.forEach((l, i) => { g.fillStyle = "rgba(138,147,163,.55)"; g.fillText(l.name, w - 4, top + i * laneH + laneH / 2); });
+  g.textAlign = "left"; g.textBaseline = "alphabetic";
+  g.strokeStyle = "rgba(38,43,53,.8)"; g.lineWidth = 1;
+  for (let i = 1; i < LANES.length; i++) { g.beginPath(); g.moveTo(0, top + i * laneH + .5); g.lineTo(w, top + i * laneH + .5); g.stroke(); }
+}
+function showTip(e, hits) {
+  const tip = $("tip");
+  const r = e.target.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  let best = null, bd = 64;
+  for (const h of hits) { const d = (h.x - mx) ** 2 + ((h.y - my) * 2) ** 2; if (d < bd) { bd = d; best = h; } }
+  if (!best) { tip.hidden = true; return null; }
+  const [title, detail] = alertText(best.a);
+  const [lane, learned] = laneOf(best.a);
+  tip.innerHTML = `<b style="color:${LANES[lane].color}">${title}</b>${detail}<div class="dim">event #${fmtN(best.a.index)} · ${secs(best.a.key.timestamp_ns)} · ${learned ? "learned baseline" : "fixed rule"}</div>`;
+  tip.hidden = false;
+  tip.style.left = Math.min(window.innerWidth - 370, e.clientX + 12) + "px"; tip.style.top = (e.clientY + 14) + "px";
+  return best;
 }
 function alertRows(list) {
   return list.map((a) => {
     const [title, detail] = alertText(a);
-    return `<tr class="click" data-index="${a.index + 1}" title="Kernel time ${secs(a.key.timestamp_ns)}: click to jump here"><td class="warn">${title}</td><td class="wrap">${detail}</td><td class="num mono">#${fmtN(a.index)}</td></tr>`;
+    const [lane, learned] = laneOf(a);
+    return `<tr class="click" data-index="${a.index + 1}" title="Kernel time ${secs(a.key.timestamp_ns)}: click to jump here"><td style="color:${LANES[lane].color}">${learned ? "◆" : "▮"} ${title}<div class="dim mono">#${fmtN(a.index)}</div></td><td class="wrap">${detail}</td></tr>`;
   });
 }
 
@@ -142,13 +249,15 @@ function drawTimeline() {
   g.scale(dpr, dpr);
   g.clearRect(0, 0, w, h);
   if (!timeline || !len) return;
-  const x = (i) => (i / len) * (w - 2) + 1;
+  const x = (i) => (i / len) * (w - GUTTER) + 1;
   const pts = timeline.points;
   // Per-interval activity: deltas between consecutive cumulative points.
   let prev = {index: 0, can_frames: 0, skb_drops: 0, syscall_alerts: 0, alerts_total: 0};
   const segs = pts.map((p) => { const s = {from: prev.index, to: p.index, can: p.can_frames - prev.can_frames, drops: p.skb_drops - prev.skb_drops, alerts: p.alerts_total - prev.alerts_total}; prev = p; return s; });
   const maxDropRate = Math.max(1e-9, ...segs.map((s) => s.drops / Math.max(1, s.to - s.from)));
   const base = h - 18;
+  laneLabels(g, w, LANE_TOP);
+  g.fillStyle = "rgba(38,43,53,.6)"; g.fillRect(w - GUTTER + 2, 0, 1, h);
   for (const s of segs) {
     const x0 = x(s.from), x1 = Math.max(x0 + 1, x(s.to));
     g.fillStyle = "rgba(79,143,214,0.35)";
@@ -156,10 +265,9 @@ function drawTimeline() {
     const dr = s.drops / Math.max(1, s.to - s.from) / maxDropRate;
     if (s.drops) { g.fillStyle = "rgba(224,102,79,0.85)"; g.fillRect(x0, base - 40 - dr * 40, x1 - x0 - 0.5, dr * 40); }
   }
-  g.fillStyle = "#f2b84b";
-  for (const a of timeline.alerts) { const ax = x(a.index); g.fillRect(ax - 1, 6, 2, 12); }
+  tlHits = drawMarks(g, timeline.marks || timeline.alerts, x, LANE_TOP);
   g.fillStyle = "#8a93a3"; g.font = "11px ui-sans-serif, system-ui";
-  g.fillText("activity per snapshot interval (blue), drop rate (red), alerts (amber)", 6, h - 4);
+  g.fillText("activity per snapshot interval (blue) and drop rate (red); alerts by lane above", 6, h - 4);
   const cx = x(cursor);
   g.fillStyle = "#5aa9ff"; g.fillRect(cx - 1, 0, 2, h);
 }
@@ -192,9 +300,17 @@ function render(res) {
   });
   $("procs").innerHTML = table(["Pid", "Comm", "Uid", "Flagged syscalls", "Denied connects"], procRows, {empty: "No security events recorded."});
   const al = [...s.derived.alerts].reverse();
-  $("alerts").innerHTML = table(["Alert", "Detail", "Event#"], alertRows(al), {empty: "No alerts up to this point."});
+  $("alerts").innerHTML = table(["Alert", "Detail"], alertRows(al), {empty: "No alerts up to this point."});
   drawTimeline();
   loadEvents();
+}
+
+function renderLegend() {
+  const counts = LANES.map(() => 0);
+  for (const a of timeline.marks || []) counts[laneOf(a)[0]]++;
+  $("legend").innerHTML = LANES.map((l, i) => `<span><i class="sw" style="background:${l.color}"></i>${l.name} <b>${counts[i]}</b></span>`).join("") +
+    `<span><i class="sw" style="background:#8a93a3;width:3px"></i>fixed rule</span><span><i class="sw hollow" style="border-color:#8a93a3"></i>learned baseline</span>` +
+    `<span>${fmtN(timeline.marks_total || 0)} alerts over the whole log</span>`;
 }
 
 async function loadEvents() {
@@ -222,7 +338,8 @@ async function refreshGateways() {
   const sel = $("gw");
   const ids = list.map((g) => g.id);
   if (sel.options.length !== ids.length) sel.innerHTML = ids.map((id) => `<option value="${id}">${id}</option>`).join("");
-  if (!gw && ids.length) { gw = ids[0]; sel.value = gw; }
+  if (!gw && ids.length) gw = ids[0];
+  if (gw && sel.value !== gw) sel.value = gw;
   const g = list.find((x) => x.id === gw);
   if (g) {
     $("m-events").textContent = fmtN(g.events); $("m-pending").textContent = fmtN(g.pending);
@@ -240,6 +357,7 @@ async function tick() {
     if (gw) {
       timeline = await api(`/api/gateways/${gw}/timeline`);
       len = timeline.len;
+      renderLegend();
       if (timeline.arch !== sysArch) {
         sysArch = timeline.arch;
         SYS = sysArch === "unknown" ? {} : await api(`/api/syscalls/${sysArch}`);
@@ -251,11 +369,18 @@ async function tick() {
   } catch (e) { console.error(e); }
 }
 
-$("gw").onchange = (e) => { gw = e.target.value; $("cf-to").value = ""; setLive(true); tick(); };
+$("gw").onchange = (e) => { gw = e.target.value; $("cf-to").value = ""; history.replaceState(null, "", `#twin/${gw}`); setLive(true); tick(); };
+window.addEventListener("hashchange", () => { const m = location.hash.match(/^#(fleet|twin)(?:\/([0-9a-f]{16}))?/); if (m) { if (m[2] && m[2] !== gw) { gw = m[2]; $("gw").value = gw; $("cf-to").value = ""; setLive(true); } setView(m[1]); tick(); } });
 $("slider").oninput = (e) => seekIndex(Number(e.target.value));
 document.querySelectorAll("[data-step]").forEach((b) => b.onclick = () => seekIndex(cursor + Number(b.dataset.step)));
 $("live").onclick = () => { setLive(!live); if (live) tick(); };
-const tlSeek = (e) => { const r = $("tl").getBoundingClientRect(); seekIndex(((e.clientX - r.left) / r.width) * len); };
+const tlSeek = (e) => {
+  const r = $("tl").getBoundingClientRect(), my = e.clientY - r.top;
+  const hit = my < LANE_TOP + LANES.length * LANE_H ? showTip(e, tlHits) : null;
+  seekIndex(hit ? hit.a.index + 1 : Math.min(1, (e.clientX - r.left - 1) / (r.width - GUTTER)) * len);
+};
+$("tl").onmousemove = (e) => { const r = $("tl").getBoundingClientRect(); if (e.clientY - r.top < LANE_TOP + LANES.length * LANE_H + 4) showTip(e, tlHits); else $("tip").hidden = true; };
+$("tl").onmouseleave = () => { $("tip").hidden = true; };
 $("tl").onmousedown = (e) => { tlSeek(e); const mv = (ev) => tlSeek(ev); window.addEventListener("mousemove", mv); window.addEventListener("mouseup", () => window.removeEventListener("mousemove", mv), {once: true}); };
 document.addEventListener("click", (e) => { const tr = e.target.closest("tr[data-index]"); if (tr) seekIndex(Number(tr.dataset.index)); });
 window.addEventListener("keydown", (e) => {
@@ -264,24 +389,134 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "ArrowLeft") seekIndex(cursor - step);
   if (e.key === "ArrowRight") seekIndex(cursor + step);
 });
-window.addEventListener("resize", drawTimeline);
+window.addEventListener("resize", () => { drawTimeline(); drawCf(); });
 
+let prodRules = null;
 $("cf-run").onclick = async () => {
   $("cf-status").textContent = "Replaying…";
   try {
     const rules = JSON.parse($("cf-rules").value);
     const t0 = performance.now();
-    const rep = await api(`/api/gateways/${gw}/counterfactual`, {method: "POST", headers: {"content-type": "application/json"},
+    cfRep = await api(`/api/gateways/${gw}/counterfactual`, {method: "POST", headers: {"content-type": "application/json"},
       body: JSON.stringify({from: Number($("cf-from").value), to: Number($("cf-to").value), warmup: Number($("cf-warm").value), rules})});
-    $("cf-status").textContent = `${fmtN(rep.range[1] - rep.range[0])} events in ${(performance.now() - t0).toFixed(0)} ms · production ${rep.baseline_alerts.length} alerts, edited ${rep.candidate_alerts.length} alerts`;
-    $("cf-base").innerHTML = table(["Alert", "Detail", "Event#"], alertRows(rep.only_baseline), {empty: "None: the edited rules raise everything production raised."});
-    $("cf-cand").innerHTML = table(["Alert", "Detail", "Event#"], alertRows(rep.only_candidate), {empty: "None: the edited rules raise nothing new."});
+    const rep = cfRep;
+    $("cf-status").textContent = `${fmtN(rep.range[1] - rep.range[0])} events replayed twice in ${(performance.now() - t0).toFixed(0)} ms`;
+    const key = (a) => JSON.stringify(a);
+    const gone = new Set(rep.only_baseline.map(key)), added = new Set(rep.only_candidate.map(key));
+    const rows = (list, mark, cls) => list.map((a) => {
+      const [title, detail] = alertText(a), [lane, learned] = laneOf(a), hit = mark.has(key(a));
+      return `<tr class="click ${hit ? cls : ""}" data-index="${a.index + 1}" title="${hit ? (cls === "gone" ? "Only production raises this" : "Only the edited rules raise this") : "Raised by both"}"><td style="color:${LANES[lane].color}">${learned ? "◆" : "▮"} ${title}<div class="dim mono">#${fmtN(a.index)}</div></td><td class="wrap">${detail}</td></tr>`;
+    });
+    $("cf-base-n").textContent = `${rep.baseline_alerts.length} alerts, ${rep.only_baseline.length} not raised by the edit`;
+    $("cf-cand-n").textContent = `${rep.candidate_alerts.length} alerts, ${rep.only_candidate.length} new`;
+    $("cf-base").innerHTML = table(["Alert", "Detail"], rows(rep.baseline_alerts, gone, "gone"), {empty: "No alerts in this range."});
+    $("cf-cand").innerHTML = table(["Alert", "Detail"], rows(rep.candidate_alerts, added, "new"), {empty: "No alerts in this range."});
+    // Per-type summary.
+    const types = {};
+    const bump = (list, k) => list.forEach((a) => { const t = alertText(a)[0]; (types[t] ||= {b: 0, c: 0, lane: laneOf(a)[0]})[k]++; });
+    bump(rep.baseline_alerts, "b"); bump(rep.candidate_alerts, "c");
+    $("cf-sum").innerHTML = table(["Alert type", "Production#", "Edited#", "Change#"], Object.entries(types).sort((x, y) => x[1].lane - y[1].lane).map(([t, v]) => {
+      const d = v.c - v.b;
+      return `<tr><td style="color:${LANES[v.lane].color}">${t}</td><td class="num mono">${v.b}</td><td class="num mono">${v.c}</td><td class="num mono ${d < 0 ? "okc" : d > 0 ? "warn" : "dim"}">${d > 0 ? "+" : ""}${d}</td></tr>`;
+    }));
+    $("cf-out").hidden = false;
+    drawCf();
   } catch (e) { $("cf-status").textContent = "Failed: " + e.message; }
 };
-api("/api/rules").then((r) => $("cf-rules").value = JSON.stringify(r, null, 2));
+function drawCf() {
+  if (!cfRep) return;
+  const [from, to] = cfRep.range;
+  const only = {base: new Set(cfRep.only_baseline.map((a) => JSON.stringify(a))), cand: new Set(cfRep.only_candidate.map((a) => JSON.stringify(a)))};
+  for (const [side, list] of [["base", cfRep.baseline_alerts], ["cand", cfRep.candidate_alerts]]) {
+    const c = $("cf-tl-" + side), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+    c.width = w * dpr; c.height = h * dpr;
+    const g = c.getContext("2d"); g.scale(dpr, dpr);
+    const top = 6, laneH = (h - 12) / LANES.length;
+    laneLabels(g, w, top, laneH);
+    const x = (i) => ((i - from) / Math.max(1, to - from)) * (w - 70) + 4;
+    g.fillStyle = side === "base" ? "rgba(224,102,79,.22)" : "rgba(89,195,140,.22)";
+    for (const a of list) if (only[side].has(JSON.stringify(a))) g.fillRect(x(a.index) - 4, 0, 8, h);
+    cfHits[side] = drawMarks(g, list, x, top, laneH);
+    if (cfHover != null) { g.fillStyle = "rgba(90,169,255,.7)"; g.fillRect(x(cfHover) - .5, 0, 1, h); }
+  }
+}
+for (const side of ["base", "cand"]) {
+  const c = $("cf-tl-" + side);
+  c.onmousemove = (e) => {
+    const [from, to] = cfRep.range, r = c.getBoundingClientRect();
+    const hit = showTip(e, cfHits[side]);
+    cfHover = hit ? hit.a.index : from + ((e.clientX - r.left - 4) / (r.width - 70)) * (to - from);
+    drawCf();
+  };
+  c.onmouseleave = () => { $("tip").hidden = true; cfHover = null; drawCf(); };
+  c.onclick = (e) => { const hit = showTip(e, cfHits[side]); if (hit) seekIndex(hit.a.index + 1); };
+}
+const PRESETS = {
+  execve: (r) => { const nr = sysArch === "aarch64" ? 221 : 59; if (!r.ignore_syscalls.includes(nr)) r.ignore_syscalls.push(nr); },
+  coolant: (r) => { r.signal_limits["EngineData.CoolantTemp"] = {min: -40, max: 95}; },
+  burst: (r) => { r.drop_burst = {window_ns: 1000000000, max_drops: 1000}; },
+  nolearn: (r) => { r.anomaly = null; },
+};
+document.querySelectorAll("[data-preset]").forEach((b) => b.onclick = () => {
+  if (b.dataset.preset === "reset") { $("cf-rules").value = JSON.stringify(prodRules, null, 2); return; }
+  try { const r = JSON.parse($("cf-rules").value); PRESETS[b.dataset.preset](r); $("cf-rules").value = JSON.stringify(r, null, 2); }
+  catch (e) { $("cf-status").textContent = "Rules are not valid JSON: " + e.message; }
+});
+api("/api/rules").then((r) => { prodRules = r; $("cf-rules").value = JSON.stringify(r, null, 2); });
 
+// ---------- fleet ----------
+const HEALTH = {ok: "ok", degraded: "degraded", stale: "stale", offline: "offline"};
+async function renderFleet() {
+  const list = await api("/api/fleet");
+  const by = (h) => list.filter((g) => g.health === h).length;
+  const total = list.reduce((s, g) => s + g.events_per_s, 0);
+  $("fleet-sum").innerHTML = list.length ? `<b>${list.length}</b> gateways · <span class="okc">${by("ok")} ok</span> · <span class="warn">${by("degraded")} degraded</span> · ${by("stale")} stale · <span class="bad">${by("offline")} offline</span> · <b>${fmtN(Math.round(total))}</b> events/s in total · <b>${fmtN(list.reduce((s, g) => s + g.events, 0))}</b> events stored`
+    : "No gateways yet. Start an agent pointed at this store.";
+  $("cards").innerHTML = list.map((g) => {
+    const seen = g.last_seen_s == null ? "never since the store started" : g.last_seen_s < 2 ? "just now" : `${g.last_seen_s < 120 ? g.last_seen_s.toFixed(0) + " s" : (g.last_seen_s / 60).toFixed(0) + " min"} ago`;
+    const kv = (label, v, bad) => `<div>${label}<b class="${bad && v ? "bad" : ""}">${fmtN(v)}</b></div>`;
+    const drops = g.drops.length ? g.drops.map((d) => `<li class="mono">if ${d.ifindex}: <b>${fmtN(d.total)}</b> drops${d.top_reason ? `, mostly reason ${d.top_reason[0]} (${fmtN(d.top_reason[1])})` : ""}${d.usual_per_s != null ? `, usually ${num(d.usual_per_s)}/s` : ""}</li>`).join("") : `<li class="dim">no kernel drops</li>`;
+    const last = g.last_alert ? alertText(g.last_alert) : null;
+    return `<div class="card ${g.health}" data-gw="${g.id}">
+      <h3><span class="badge ${g.health}">${HEALTH[g.health]}</span><span class="mono">${g.id}</span></h3>
+      <div class="meta">${esc(g.arch)} · epoch ${g.epoch} · last batch ${seen}</div>
+      <div class="rate"><div><b>${fmtN(Math.round(g.events_per_s))}</b><div class="dim" style="font-size:11px">events/s (10 s)</div></div><canvas data-spark='${JSON.stringify(g.rate_history)}'></canvas></div>
+      <div class="kv">${kv("events", g.events)}${kv("kernel lost", g.kernel_lost, 1)}${kv("shed", g.shed, 1)}${kv("WAL dropped", g.wal_dropped, 1)}
+        ${kv("seq gaps", g.unexplained_gaps, 1)}${kv("late events", g.late_events, 1)}${kv("dup batches", g.duplicate_batches)}${kv("alerts", g.alerts_total)}</div>
+      ${g.issues.length ? `<div class="sub">Health</div><ul>${g.issues.map((i) => `<li class="${g.health === "offline" ? "bad" : "warn"}">${esc(i)}</li>`).join("")}</ul>` : ""}
+      <div class="sub">Kernel drops</div><ul>${drops}</ul>
+      ${g.active.length ? `<div class="sub">Active now</div><ul>${g.active.map((a) => `<li class="warn">${esc(a)}</li>`).join("")}</ul>` : ""}
+      ${last ? `<div class="sub">Last alert</div><div>${last[0]} <span class="dim">${last[1]}</span></div>` : ""}
+    </div>`;
+  }).join("");
+  document.querySelectorAll("canvas[data-spark]").forEach((c) => {
+    const v = JSON.parse(c.dataset.spark), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+    c.width = w * dpr; c.height = h * dpr;
+    const g = c.getContext("2d"); g.scale(dpr, dpr);
+    const max = Math.max(1, ...v), x = (i) => (i / (v.length - 1)) * (w - 2) + 1, y = (n) => h - 2 - (n / max) * (h - 6);
+    g.beginPath(); v.forEach((n, i) => i ? g.lineTo(x(i), y(n)) : g.moveTo(x(i), y(n)));
+    g.strokeStyle = "#4f8fd6"; g.lineWidth = 1.5; g.stroke();
+    g.lineTo(x(v.length - 1), h); g.lineTo(x(0), h); g.closePath(); g.fillStyle = "rgba(79,143,214,.15)"; g.fill();
+  });
+}
+$("cards").onclick = (e) => { const c = e.target.closest("[data-gw]"); if (c) { gw = c.dataset.gw; $("gw").value = gw; $("cf-to").value = ""; setView("twin"); setLive(true); tick(); } };
+function setView(v) {
+  view = v;
+  $("view-fleet").hidden = v !== "fleet"; $("view-twin").hidden = v !== "twin";
+  $("tab-fleet").classList.toggle("on", v === "fleet"); $("tab-twin").classList.toggle("on", v === "twin");
+  document.querySelectorAll("header .stat").forEach((el) => el.hidden = v === "fleet");
+  history.replaceState(null, "", v === "fleet" ? "#fleet" : `#twin${gw ? "/" + gw : ""}`);
+  if (v === "fleet") renderFleet().catch(console.error); else drawTimeline();
+}
+document.querySelectorAll("nav [data-view]").forEach((b) => b.onclick = () => setView(b.dataset.view));
+
+{
+  const m = location.hash.match(/^#(fleet|twin)(?:\/([0-9a-f]{16}))?/);
+  if (m && m[2]) gw = m[2];
+  setView(m ? m[1] : "twin");
+}
 tick();
-setInterval(() => { if (live) tick(); }, 1000);
+setInterval(() => { if (view === "fleet") renderFleet().catch(console.error); else if (live) tick(); }, 1000);
 </script>
 </body>
 </html>

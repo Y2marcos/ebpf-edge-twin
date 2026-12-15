@@ -1,0 +1,12 @@
+# Simulated gateway under load (demo): its ring buffer runs 97% full, so the
+# agent sheds load and the kernel loses some events. Shows up as "degraded"
+# in the fleet view.
+gateway_id = "00c0ffee00000004"
+store_url = "ws://store:7070/ingest"
+
+[uplink]
+token = "demo-token-websocket-gateway-0004"
+
+[wal]
+dir = "/var/lib/edge-agent/wal"
+fsync = false

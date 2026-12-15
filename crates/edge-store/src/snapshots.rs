@@ -1,11 +1,11 @@
 //! Snapshot files: `snapshots/<index:020>.snap`, written atomically
 //! (temp file + rename), indexed in memory by log index.
 
-use edge_twin::replay::{decode_snapshot, encode_snapshot, ReplayError, SnapshotSink, SnapshotStore};
+use edge_twin::replay::{decode_snapshot, encode_snapshot, ReplayError, SnapshotSink, SnapshotStore, SNAP_MAGIC};
 use edge_twin::TwinState;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub struct FileSnapshots {
@@ -19,10 +19,21 @@ impl FileSnapshots {
         fs::create_dir_all(dir)?;
         let mut indices = BTreeSet::new();
         for entry in fs::read_dir(dir)? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             let name = name.to_string_lossy();
             if let Some(idx) = name.strip_suffix(".snap").and_then(|s| s.parse().ok()) {
-                indices.insert(idx);
+                // Written by a build with another state layout: drop it, the
+                // store rebuilds snapshots from the log.
+                let mut magic = [0u8; 4];
+                let current = fs::File::open(entry.path()).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
+                    && &magic == SNAP_MAGIC;
+                if current {
+                    indices.insert(idx);
+                } else {
+                    tracing::info!(path = %entry.path().display(), "removing snapshot in an old format");
+                    fs::remove_file(entry.path())?;
+                }
             }
         }
         Ok(Self { dir: dir.to_path_buf(), indices, durable })

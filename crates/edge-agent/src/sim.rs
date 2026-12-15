@@ -12,6 +12,10 @@ pub struct SimConfig {
     /// Seconds after start at which the scripted incident unfolds (0 = none).
     pub incident_span_s: u64,
     pub seed: u64,
+    /// Pretend the kernel ring buffer is this full (percent). Above the
+    /// shedding threshold the agent sheds low-priority events; at 95% and up
+    /// one event in 200 also fails to reserve (kernel loss).
+    pub ring_fill_pct: u64,
 }
 
 pub async fn run(cfg: SimConfig, pipeline: &mut Pipeline) -> anyhow::Result<()> {
@@ -24,16 +28,29 @@ pub async fn run(cfg: SimConfig, pipeline: &mut Pipeline) -> anyhow::Result<()> 
         ..Default::default()
     });
     let mut pending = synth.next();
+    let ring_bytes: u64 = 1 << 20;
+    let (mut submitted, mut reserve_failed) = (0u64, 0u64);
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         let now = clock::monotonic_ns();
         while let Some(ev) = pending.filter(|e| e.timestamp_ns <= now) {
+            submitted += 1;
+            // A failed reserve never gets a sequence id, so it leaves no gap:
+            // count a phantom event as lost and deliver the real one.
+            if cfg.ring_fill_pct >= 95 && submitted % 200 == 0 {
+                reserve_failed += 1;
+            }
             pipeline.push(ev)?;
             pending = synth.next();
         }
-        pipeline.set_kernel_stats(KernelStats { ring_bytes: 1 << 20, ..Default::default() });
+        pipeline.set_kernel_stats(KernelStats {
+            ring_bytes,
+            avail_bytes: ring_bytes * cfg.ring_fill_pct.min(100) / 100,
+            reserve_failed,
+            submitted,
+        });
         pipeline.tick()?;
     }
 }

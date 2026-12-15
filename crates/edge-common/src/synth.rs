@@ -39,6 +39,10 @@ pub struct Incident {
     pub drop_burst_len: u32,
     /// The `can-bridge` daemon calls execve() and connects to 203.0.113.7:4444.
     pub intrusion_at_ns: u64,
+    /// Someone injects spoofed EngineData frames (7,900 rpm) on top of the
+    /// real ones, one per CAN slot, for `spoof_ns`.
+    pub spoof_at_ns: u64,
+    pub spoof_ns: u64,
 }
 
 impl Incident {
@@ -51,6 +55,8 @@ impl Incident {
             drop_burst_at_ns: span_ns * 3 / 5,
             drop_burst_len: 400,
             intrusion_at_ns: span_ns * 7 / 10,
+            spoof_at_ns: span_ns * 4 / 5,
+            spoof_ns: 1_000_000_000,
         }
     }
 }
@@ -99,6 +105,8 @@ pub struct Synth {
     burst_left: u32,
     burst_fired: bool,
     intrusion_done: bool,
+    /// Payload of the last genuine EngineData frame (the spoofer copies it).
+    last_engine: [u8; 8],
 }
 
 /// CAN ids used by the generator (match `deploy/twin/gateway.dbc`).
@@ -111,7 +119,18 @@ impl Synth {
     pub fn new(cfg: SynthConfig) -> Self {
         let rng = Rng::new(cfg.seed);
         let t = cfg.start_ns;
-        Self { cfg, rng, t, seq: 0, frame: 0, pending: Vec::new(), burst_left: 0, burst_fired: false, intrusion_done: false }
+        Self {
+            cfg,
+            rng,
+            t,
+            seq: 0,
+            frame: 0,
+            pending: Vec::new(),
+            burst_left: 0,
+            burst_fired: false,
+            intrusion_done: false,
+            last_engine: [0; 8],
+        }
     }
 
     fn rel(&self) -> u64 {
@@ -152,6 +171,7 @@ impl Synth {
                 e.payload[4] = (self.rng.below(100)) as u8;
                 // Gear: Drive, or Neutral once the engine protects itself.
                 e.payload[5] = if temp > 120 { 2 } else { 3 };
+                self.last_engine.copy_from_slice(&e.payload[..8]);
             }
             4..=6 => {
                 if let Some(inc) = &self.cfg.incident {
@@ -240,13 +260,7 @@ impl Iterator for Synth {
                     sa[2..4].copy_from_slice(&4444u16.to_be_bytes());
                     sa[4..8].copy_from_slice(&[203, 0, 113, 7]);
                     // pending is a stack: push in reverse order of emission
-                    self.pending.push(self.alert(
-                        4242,
-                        "can-bridge",
-                        connect,
-                        alert_flags::CONNECT_DENIED,
-                        Some(sa),
-                    ));
+                    self.pending.push(self.alert(4242, "can-bridge", connect, alert_flags::CONNECT_DENIED, Some(sa)));
                     self.pending.push(self.alert(
                         4242,
                         "can-bridge",
@@ -268,6 +282,18 @@ impl Iterator for Synth {
             if let Some(e) = self.can_frame() {
                 self.pending.insert(0, e);
             }
+            if let Some(inc) = &self.cfg.incident {
+                if rel >= inc.spoof_at_ns && rel < inc.spoof_at_ns + inc.spoof_ns {
+                    let mut e = TelemetryEvent::zeroed();
+                    e.kind = kind::CAN_FRAME;
+                    e.ifindex = self.cfg.can_ifindex;
+                    e.code = ID_ENGINE;
+                    e.payload_len = 8;
+                    e.payload[..8].copy_from_slice(&self.last_engine);
+                    e.payload[0..2].copy_from_slice(&((7_900.0f64 / 0.25) as u16).to_le_bytes());
+                    self.pending.insert(0, e);
+                }
+            }
         }
     }
 }
@@ -278,9 +304,8 @@ mod tests {
 
     #[test]
     fn deterministic_and_ordered() {
-        let mk = || {
-            Synth::new(SynthConfig { incident: Some(Incident::spread_over(2_000_000_000)), ..Default::default() })
-        };
+        let mk =
+            || Synth::new(SynthConfig { incident: Some(Incident::spread_over(2_000_000_000)), ..Default::default() });
         let a: Vec<_> = mk().take(30_000).collect();
         let b: Vec<_> = mk().take(30_000).collect();
         assert_eq!(a, b);

@@ -6,11 +6,11 @@ use crate::log::{FileLog, RecordFile};
 use crate::snapshots::FileSnapshots;
 use edge_common::{Batch, EventKey, StoredEvent, TelemetryEvent};
 use edge_twin::replay::{EventLog, SnapshotBuilder, SnapshotPolicy, SnapshotStore};
-use edge_twin::{Twin, TwinState};
+use edge_twin::{Alert, Twin, TwinState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -34,7 +34,10 @@ pub struct PartitionMeta {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestOutcome {
-    Applied { events: usize, late: usize },
+    Applied {
+        events: usize,
+        late: usize,
+    },
     Duplicate,
     /// `prev_batch_id` has not been applied yet: not stored, not acknowledged.
     OutOfOrder,
@@ -66,7 +69,21 @@ pub struct Partition {
     /// batch they follow. Not acknowledged, so not journaled: if the store
     /// restarts, the agent sends them again.
     held: BTreeMap<u64, Batch>,
+    /// Every alert the head has raised (newest `MAX_MARKS` in memory, all of
+    /// them in `alerts.jsonl`), for marking the whole timeline.
+    marks: VecDeque<Alert>,
+    marks_total: u64,
+    marks_file: fs::File,
+    /// Store wall-clock time of the last applied batch.
+    pub last_ingest_wall_ns: u64,
+    /// Events applied per store wall-clock second (newest last).
+    ingest_hist: VecDeque<(u64, u64)>,
 }
+
+/// Alerts kept in memory for the timeline.
+const MAX_MARKS: usize = 20_000;
+/// Seconds of ingest history kept for the fleet view.
+const INGEST_HISTORY_S: u64 = 120;
 
 /// Out-of-order batches kept per gateway while their predecessor is missing.
 const MAX_HELD: usize = 256;
@@ -94,9 +111,36 @@ impl Partition {
         let from = builder.state.applied;
         let mut tail = Vec::new();
         log.visit(from..log.len(), &mut |e| tail.push(*e)).map_err(io::Error::other)?;
+        let mut tail_alerts = Vec::new();
         for e in &tail {
-            builder.push(e, &mut snaps).map_err(io::Error::other)?;
+            builder.push_collect(e, &mut snaps, &mut tail_alerts).map_err(io::Error::other)?;
         }
+
+        // Alerts before the replayed tail come from the file; the tail's were
+        // just raised again. Rewrite the file so both agree.
+        let marks_path = dir.join("alerts.jsonl");
+        let mut marks: Vec<Alert> = match fs::File::open(&marks_path) {
+            Ok(f) => io::BufReader::new(f)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|l| serde_json::from_str::<Alert>(&l).ok())
+                .filter(|a| a.index < from)
+                .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        marks.extend(tail_alerts);
+        let tmp = dir.join("alerts.jsonl.tmp");
+        let mut text = Vec::new();
+        for a in &marks {
+            serde_json::to_writer(&mut text, a)?;
+            text.push(b'\n');
+        }
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &marks_path)?;
+        let marks_file = fs::OpenOptions::new().append(true).open(&marks_path)?;
+        let marks_total = marks.len() as u64;
+        let marks: VecDeque<Alert> = marks.into_iter().rev().take(MAX_MARKS).rev().collect();
 
         // Recover events that were acknowledged but still in the reorder window.
         let journal = RecordFile::open(&dir.join("reorder.journal"))?;
@@ -121,6 +165,11 @@ impl Partition {
             durable: cfg.durable,
             cursor: None,
             held: BTreeMap::new(),
+            marks,
+            marks_total,
+            marks_file,
+            last_ingest_wall_ns: 0,
+            ingest_hist: VecDeque::new(),
         })
     }
 
@@ -131,6 +180,30 @@ impl Partition {
 
     pub fn pending(&self) -> usize {
         self.reorder.len()
+    }
+
+    /// Alerts raised so far, oldest first (the newest `MAX_MARKS`).
+    pub fn marks(&self) -> &VecDeque<Alert> {
+        &self.marks
+    }
+
+    /// Alerts raised over the whole log, including ones no longer in memory.
+    pub fn marks_total(&self) -> u64 {
+        self.marks_total
+    }
+
+    /// Events applied in each of the last `secs` complete store wall-clock
+    /// seconds before `now_ns`, oldest first.
+    pub fn ingest_rate(&self, now_ns: u64, secs: u64) -> Vec<u64> {
+        let now_s = now_ns / 1_000_000_000;
+        let first = now_s.saturating_sub(secs);
+        let mut out = vec![0; secs as usize];
+        for &(s, n) in &self.ingest_hist {
+            if s >= first && s < now_s {
+                out[(s - first) as usize] += n;
+            }
+        }
+        out
     }
 
     /// Highest batch id applied (everything up to it is in the log).
@@ -197,6 +270,16 @@ impl Partition {
         self.meta.shed = h.shed;
         self.meta.batches += 1;
         self.meta.late_events += late.len() as u64;
+        let now = crate::server::wall_ns();
+        self.last_ingest_wall_ns = now;
+        let sec = now / 1_000_000_000;
+        match self.ingest_hist.back_mut() {
+            Some((s, n)) if *s == sec => *n += accepted.len() as u64,
+            _ => self.ingest_hist.push_back((sec, accepted.len() as u64)),
+        }
+        while self.ingest_hist.front().is_some_and(|&(s, _)| s + INGEST_HISTORY_S < sec) {
+            self.ingest_hist.pop_front();
+        }
         self.flush(false)?;
         self.save_meta()?;
         Ok(IngestOutcome::Applied { events: accepted.len(), late: late.len() })
@@ -204,12 +287,13 @@ impl Partition {
 
     /// Commit events that have left the reorder window (all of them if `all`).
     pub fn flush(&mut self, all: bool) -> io::Result<usize> {
-        let Some((&newest, _)) = self.reorder.last_key_value() else { return Ok(0) };
+        let Some((&newest, _)) = self.reorder.last_key_value() else {
+            return Ok(0);
+        };
         let mut out = Vec::new();
         while let Some((&k, _)) = self.reorder.first_key_value() {
-            let ripe = all
-                || k.epoch < newest.epoch
-                || k.timestamp_ns.saturating_add(self.window_ns) <= newest.timestamp_ns;
+            let ripe =
+                all || k.epoch < newest.epoch || k.timestamp_ns.saturating_add(self.window_ns) <= newest.timestamp_ns;
             if !ripe {
                 break;
             }
@@ -223,8 +307,22 @@ impl Partition {
         if self.durable {
             self.log.sync()?;
         }
+        let mut alerts = Vec::new();
         for e in &out {
-            self.builder.push(e, &mut self.snaps).map_err(io::Error::other)?;
+            self.builder.push_collect(e, &mut self.snaps, &mut alerts).map_err(io::Error::other)?;
+        }
+        if !alerts.is_empty() {
+            let mut text = Vec::new();
+            for a in &alerts {
+                serde_json::to_writer(&mut text, a)?;
+                text.push(b'\n');
+            }
+            self.marks_file.write_all(&text)?;
+            self.marks_total += alerts.len() as u64;
+            self.marks.extend(alerts);
+            while self.marks.len() > MAX_MARKS {
+                self.marks.pop_front();
+            }
         }
         if self.reorder.is_empty() {
             self.journal.truncate()?;
@@ -322,11 +420,13 @@ mod tests {
         // The log is strictly ordered and seq ids are complete.
         let mut prev = None;
         let mut seqs = Vec::new();
-        p.log.visit(0..p.log.len(), &mut |e| {
-            assert!(prev.is_none_or(|k| k < e.key()));
-            prev = Some(e.key());
-            seqs.push(e.ev.seq_id);
-        }).unwrap();
+        p.log
+            .visit(0..p.log.len(), &mut |e| {
+                assert!(prev.is_none_or(|k| k < e.key()));
+                prev = Some(e.key());
+                seqs.push(e.ev.seq_id);
+            })
+            .unwrap();
         seqs.sort();
         assert_eq!(seqs, (0..20_000).collect::<Vec<_>>());
         // The head state equals a full replay of the log.

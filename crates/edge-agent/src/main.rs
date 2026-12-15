@@ -5,7 +5,7 @@ use edge_agent::pipeline::Pipeline;
 use edge_agent::shed::Shedder;
 use edge_agent::uplink::{self, UplinkStats};
 use edge_agent::wal::Wal;
-use edge_agent::{sim, clock};
+use edge_agent::{clock, sim};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,13 @@ struct Args {
     /// Spread a scripted incident over this many seconds (0 = no incident).
     #[arg(long, default_value_t = 60)]
     sim_incident_secs: u64,
+    /// Seed of the simulated traffic (different gateways, different values).
+    #[arg(long, default_value_t = 0x5EED)]
+    sim_seed: u64,
+    /// Simulate a kernel ring buffer this full (percent): above 75% the agent
+    /// sheds load, at 95% and up some events are lost in the kernel.
+    #[arg(long, default_value_t = 0)]
+    sim_ring_fill: u64,
     /// Stop after this many seconds (default: run until Ctrl-C).
     #[arg(long)]
     run_for: Option<u64>,
@@ -98,7 +105,11 @@ async fn main() -> anyhow::Result<()> {
             - edge_common::wire::MAC_LEN;
         let fit = (room / edge_common::EVENT_SIZE).saturating_sub(1).max(1);
         if cfg.batch.max_events > fit {
-            tracing::info!(max_events = fit, datagram = cfg.uplink.mqttsn_max_datagram, "batch size fitted to MQTT-SN datagrams");
+            tracing::info!(
+                max_events = fit,
+                datagram = cfg.uplink.mqttsn_max_datagram,
+                "batch size fitted to MQTT-SN datagrams"
+            );
             cfg.batch.max_events = fit;
         }
         cfg.batch.marker_every_ms.get_or_insert(250);
@@ -166,7 +177,12 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let result = if args.simulate {
-        let sc = sim::SimConfig { can_rate_hz: args.sim_rate, incident_span_s: args.sim_incident_secs, seed: 0x5EED };
+        let sc = sim::SimConfig {
+            can_rate_hz: args.sim_rate,
+            incident_span_s: args.sim_incident_secs,
+            seed: args.sim_seed,
+            ring_fill_pct: args.sim_ring_fill,
+        };
         tokio::select! {
             r = sim::run(sc, &mut pipeline) => r,
             _ = stop => Ok(()),

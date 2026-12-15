@@ -62,17 +62,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose up -d --build
-      - name: Both gateways stream into the store
+      - name: All three gateways stream into the store
         run: |
           for i in $(seq 60); do
             n=$(curl -sf localhost:7070/api/gateways | python3 -c 'import json,sys; print(sum(1 for g in json.load(sys.stdin) if g["events"] > 1000))' || echo 0)
-            [ "$n" = 2 ] && break
+            [ "$n" = 3 ] && break
             sleep 2
           done
           curl -sf localhost:7070/api/gateways | python3 -m json.tool
           curl -sf localhost:7070/metrics | grep -E '^edge_(store|gateway_events)'
-          [ "$n" = 2 ]
+          [ "$n" = 3 ]
           curl -sf localhost:7070/metrics | grep -q 'edge_store_rejected_batches_total{reason="auth"} 0'
+      - name: Fleet view reports the loaded gateway as degraded
+        run: |
+          curl -sf localhost:7070/api/fleet | python3 -c '
+          import json, sys
+          fleet = {g["id"]: g for g in json.load(sys.stdin)}
+          for id, g in sorted(fleet.items()):
+              print(id, g["health"], round(g["events_per_s"]), g["issues"])
+          assert fleet["00c0ffee00000002"]["health"] == "ok"
+          assert fleet["00c0ffee00000003"]["health"] == "ok"
+          assert fleet["00c0ffee00000004"]["health"] == "degraded"
+          assert fleet["00c0ffee00000004"]["kernel_lost"] > 0'
       - if: always()
         run: docker compose logs --tail 50
 
