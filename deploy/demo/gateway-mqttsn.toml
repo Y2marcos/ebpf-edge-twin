@@ -1,0 +1,11 @@
+# Simulated gateway streaming over MQTT-SN / UDP (demo).
+gateway_id = "00c0ffee00000003"
+store_url = "mqttsn://store:1884"
+
+[uplink]
+token = "demo-token-mqttsn-gateway-00000003"
+mqttsn_max_datagram = 1400
+
+[wal]
+dir = "/var/lib/edge-agent/wal"
+fsync = false

@@ -2,10 +2,22 @@
 #
 # Hex id of this gateway. Leave empty to derive one from /etc/machine-id.
 gateway_id = "00c0ffee00000001"
-# Event store ingest endpoint (WebSocket).
+# Event store ingest endpoint: ws:// or wss:// (WebSocket, TLS) or mqttsn://host:1884 (UDP).
 store_url = "ws://twin.example.internal:7070/ingest"
 # IPv4 and IPv6 destinations that audited services (check_connect = true) may connect to.
 connect_allow = ["10.0.0.1", "10.0.0.2", "fd00::1"]
+
+[uplink]
+# Secret shared with the store's --tokens file; every batch is signed with it.
+# token_file = "/etc/edge-agent/token"
+# PEM CA (or self-signed certificate) of a wss:// store; default: Web PKI roots.
+# ca_file = "/etc/edge-agent/store-ca.pem"
+# WebSocket: batches in flight.
+window = 16
+# MQTT-SN: datagram size (batches are fitted to it), batches in flight, resend timeout.
+mqttsn_max_datagram = 1400
+mqttsn_window = 64
+mqttsn_retry_ms = 500
 
 [probes]
 # Built by scripts/build-probes.sh, installed next to the agent.

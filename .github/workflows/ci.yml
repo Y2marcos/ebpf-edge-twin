@@ -54,3 +54,24 @@ jobs:
       - run: scripts/build-probes.sh
       - run: cargo +stable build --release -p edge-agent -p edge-store
       - run: uname -r && scripts/kernel-test.sh
+
+  # The one-command demo: build the image, start the store and both simulated
+  # gateways (WebSocket and MQTT-SN, signed batches), and check they stream.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+      - name: Both gateways stream into the store
+        run: |
+          for i in $(seq 60); do
+            n=$(curl -sf localhost:7070/api/gateways | python3 -c 'import json,sys; print(sum(1 for g in json.load(sys.stdin) if g["events"] > 1000))' || echo 0)
+            [ "$n" = 2 ] && break
+            sleep 2
+          done
+          curl -sf localhost:7070/api/gateways | python3 -m json.tool
+          curl -sf localhost:7070/metrics | grep -E '^edge_(store|gateway_events)'
+          [ "$n" = 2 ]
+          curl -sf localhost:7070/metrics | grep -q 'edge_store_rejected_batches_total{reason="auth"} 0'
+      - if: always()
+        run: docker compose logs --tail 50

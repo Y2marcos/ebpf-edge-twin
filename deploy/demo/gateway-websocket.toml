@@ -1,0 +1,10 @@
+# Simulated gateway streaming over WebSocket (demo).
+gateway_id = "00c0ffee00000002"
+store_url = "ws://store:7070/ingest"
+
+[uplink]
+token = "demo-token-websocket-gateway-0002"
+
+[wal]
+dir = "/var/lib/edge-agent/wal"
+fsync = false

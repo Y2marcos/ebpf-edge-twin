@@ -1,0 +1,5 @@
+# Gateway tokens for the Docker Compose demo only. Generate real ones with
+#   openssl rand -hex 32
+# Format: <gateway id, hex> <token>
+00c0ffee00000002 demo-token-websocket-gateway-0002
+00c0ffee00000003 demo-token-mqttsn-gateway-00000003

@@ -1,0 +1,42 @@
+# One-command demo: the event store with its twin UI, and two simulated
+# gateways, one over WebSocket and one over MQTT-SN (UDP). Both sign their
+# batches with their own token; the store refuses anything else.
+#
+#   docker compose up --build
+#   open http://localhost:7070          (Prometheus metrics: /metrics)
+#
+# The tokens in deploy/demo are for this demo only.
+services:
+  store:
+    build: .
+    image: ebpf-edge-twin:demo
+    command:
+      - edge-store
+      - --listen=0.0.0.0:7070
+      - --mqttsn-listen=0.0.0.0:1884
+      - --data=/data
+      - --tokens=/etc/edge-demo/tokens
+      - --dbc=/etc/edge-twin/gateway.dbc
+      - --rules=/etc/edge-twin/rules.json
+    ports:
+      - "7070:7070"
+    volumes:
+      - store-data:/data
+      - ./deploy/demo:/etc/edge-demo:ro
+
+  gateway-websocket:
+    image: ebpf-edge-twin:demo
+    depends_on: [store]
+    command: edge-agent -c /etc/edge-demo/gateway-websocket.toml --simulate --sim-rate 3000 --sim-incident-secs 90
+    volumes:
+      - ./deploy/demo:/etc/edge-demo:ro
+
+  gateway-mqttsn:
+    image: ebpf-edge-twin:demo
+    depends_on: [store]
+    command: edge-agent -c /etc/edge-demo/gateway-mqttsn.toml --simulate --sim-rate 1000 --sim-incident-secs 120
+    volumes:
+      - ./deploy/demo:/etc/edge-demo:ro
+
+volumes:
+  store-data:
