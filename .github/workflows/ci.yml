@@ -75,3 +75,22 @@ jobs:
           curl -sf localhost:7070/metrics | grep -q 'edge_store_rejected_batches_total{reason="auth"} 0'
       - if: always()
         run: docker compose logs --tail 50
+
+  # Gateway CPU overhead at 10,000 CAN frames/s on vcan0: agent CPU time plus
+  # BPF program run time must stay under 3 % of one core.
+  overhead:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Install bpf-linker
+        run: |
+          curl -sSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | zstd -d | sudo tar -x -C /usr/local/bin
+      - run: scripts/build-probes.sh
+      - run: cargo +stable build --release -p edge-agent -p edge-store
+      - run: nproc && lscpu | grep 'Model name' && scripts/bench-overhead.sh

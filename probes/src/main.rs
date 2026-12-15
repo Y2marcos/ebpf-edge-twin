@@ -17,7 +17,7 @@
 #![feature(core_intrinsics)]
 #![allow(internal_features)]
 
-use aya_ebpf::bindings::{__sk_buff, BPF_RB_AVAIL_DATA, BPF_RB_RING_SIZE};
+use aya_ebpf::bindings::{__sk_buff, BPF_RB_AVAIL_DATA, BPF_RB_NO_WAKEUP, BPF_RB_RING_SIZE};
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
     bpf_probe_read_kernel_buf, bpf_probe_read_user,
@@ -102,7 +102,12 @@ fn finish(entry: aya_ebpf::maps::ring_buf::RingBufEntry<TelemetryEvent>, ev: *mu
         (*ev).seq_id = seq;
         (*ev).timestamp_ns = bpf_ktime_get_ns();
     }
-    entry.submit(0);
+    // CAN frames do not wake the agent (it drains the ring on its own tick,
+    // every 20 ms at most), except every 256th, which bounds the backlog at
+    // high rates. Drops and alerts wake it at once. At 10k frames/s this turns
+    // 10,000 epoll wakeups per second into about 90.
+    let quiet = unsafe { (*ev).kind } == kind::CAN_FRAME && seq & 255 != 0;
+    entry.submit(if quiet { BPF_RB_NO_WAKEUP as u64 } else { 0 });
     stat_add(stat::EVENTS_SUBMITTED, 1);
     if seq & 63 == 0 {
         let avail = EVENTS.query(BPF_RB_AVAIL_DATA as u64);

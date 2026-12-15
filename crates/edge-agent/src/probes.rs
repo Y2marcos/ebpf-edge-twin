@@ -134,16 +134,11 @@ impl Probes {
             tokio::select! {
                 guard = self.ring.readable_mut() => {
                     let mut guard = guard?;
-                    let ring = guard.get_inner_mut();
-                    while let Some(item) = ring.next() {
-                        match TelemetryEvent::from_ne_bytes(&item) {
-                            Some(ev) => pipeline.push(ev)?,
-                            None => tracing::warn!(len = item.len(), "short ring buffer record"),
-                        }
-                    }
+                    drain(guard.get_inner_mut(), pipeline)?;
                     guard.clear_ready();
                 }
-                _ = tick.tick() => {}
+                // Most CAN frames are submitted without a wakeup: drain on the tick.
+                _ = tick.tick() => drain(self.ring.get_mut(), pipeline)?,
             }
             if last_stats.elapsed() >= stats_every {
                 last_stats = std::time::Instant::now();
@@ -152,4 +147,14 @@ impl Probes {
             pipeline.tick()?;
         }
     }
+}
+
+fn drain(ring: &mut RingBuf<MapData>, pipeline: &mut Pipeline) -> std::io::Result<()> {
+    while let Some(item) = ring.next() {
+        match TelemetryEvent::from_ne_bytes(&item) {
+            Some(ev) => pipeline.push(ev)?,
+            None => tracing::warn!(len = item.len(), "short ring buffer record"),
+        }
+    }
+    Ok(())
 }
