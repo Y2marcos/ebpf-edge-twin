@@ -1,0 +1,64 @@
+# edge-agent configuration
+#
+# Hex id of this gateway. Leave empty to derive one from /etc/machine-id.
+gateway_id = "00c0ffee00000001"
+# Event store ingest endpoint (WebSocket).
+store_url = "ws://twin.example.internal:7070/ingest"
+# IPv4 destinations that audited services (check_connect = true) may connect to.
+connect_allow = ["10.0.0.1", "10.0.0.2"]
+
+[probes]
+# Built by scripts/build-probes.sh, installed next to the agent.
+path = "/usr/lib/edge-agent/edge-probes"
+can_interfaces = ["can0"]
+can_egress = false
+track_drops = true
+audit_syscalls = true
+# 1 MiB shared ring buffer (power of two, multiple of the page size).
+ringbuf_bytes = 1048576
+stats_interval_ms = 100
+
+[batch]
+# At most 681 events fit one 64 KiB WAL segment.
+max_events = 512
+max_latency_ms = 20
+
+[shedding]
+# Delta-compress non-critical CAN ids above 75% ring fill, back to raw below 50%.
+fill_enter = 0.75
+fill_exit = 0.50
+# Forward an unchanged frame at least every 100 ms so the twin's timeout rules hold.
+keepalive_ns = 100000000
+# CAN keys that are never compressed (bit 31 set = 29-bit extended id).
+critical_can_ids = [0x123, 0x98FF00FE]
+
+[wal]
+dir = "/var/lib/edge-agent/wal"
+segment_bytes = 65536
+# 256 x 64 KiB = 16 MiB of history survives an uplink outage.
+max_segments = 256
+flush_bytes = 32768
+flush_interval_ms = 1000
+fsync = true
+
+# Syscall allowlist per service. Anything else the service calls raises an alert.
+[[policies]]
+comm = "can-bridge"
+uid = 1001
+check_connect = true
+syscalls = [
+  "read", "write", "close", "openat", "fstat", "newfstatat", "lseek", "mmap", "munmap", "mprotect", "brk",
+  "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "ioctl", "pread64", "pwrite64", "readv", "writev",
+  "socket", "connect", "bind", "sendto", "recvfrom", "sendmsg", "recvmsg", "setsockopt", "getsockopt",
+  "epoll_create1", "epoll_ctl", "epoll_pwait", "futex", "nanosleep", "clock_nanosleep", "clock_gettime",
+  "getrandom", "exit", "exit_group", "sched_yield", "madvise", "fcntl", "ppoll", "statx",
+]
+
+[[policies]]
+comm = "mosquitto"
+check_connect = false
+syscalls = [
+  "read", "write", "close", "openat", "fstat", "newfstatat", "mmap", "munmap", "brk", "accept4",
+  "socket", "bind", "listen", "sendto", "recvfrom", "setsockopt", "epoll_create1", "epoll_ctl",
+  "epoll_pwait", "futex", "clock_gettime", "getrandom", "exit_group", "fcntl", "ppoll",
+]

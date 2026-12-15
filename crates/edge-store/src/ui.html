@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gateway twin</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b35; --text: #d8dde6; --muted: #8a93a3;
+    --accent: #5aa9ff; --can: #4f8fd6; --drop: #e0664f; --alert: #f2b84b; --ok: #59c38c;
+    font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  header { display: flex; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  select, input, button, textarea { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; padding: 4px 8px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); color: #06121f; border-color: var(--accent); }
+  .stat { color: var(--muted); }
+  .stat b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  main { padding: 12px 16px 32px; }
+  #tl { width: 100%; height: 120px; display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: crosshair; }
+  .controls { display: flex; gap: 6px; align-items: center; margin: 8px 0 4px; flex-wrap: wrap; }
+  #slider { flex: 1; min-width: 200px; accent-color: var(--accent); }
+  .readout { font-variant-numeric: tabular-nums; color: var(--muted); margin-bottom: 12px; }
+  .readout b { color: var(--text); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; min-width: 0; }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td, th { text-align: left; padding: 3px 6px 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  td.num, th.num { text-align: right; }
+  td.wrap { white-space: normal; min-width: 160px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .scroll { max-height: 280px; overflow: auto; }
+  .bad { color: var(--drop); }
+  .warn { color: var(--alert); }
+  .okc { color: var(--ok); }
+  tr.click { cursor: pointer; }
+  tr.click:hover td { background: #1e2330; }
+  .empty { color: var(--muted); padding: 6px 0; }
+  textarea { width: 100%; height: 200px; }
+  .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+  .wide { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Gateway twin</h1>
+  <label class="stat">Gateway <select id="gw"></select></label>
+  <span class="stat">events <b id="m-events">-</b></span>
+  <span class="stat">in reorder window <b id="m-pending">-</b></span>
+  <span class="stat">kernel lost <b id="m-lost">-</b></span>
+  <span class="stat">shed <b id="m-shed">-</b></span>
+  <span class="stat">late <b id="m-late">-</b></span>
+  <span class="stat">sync p99 <b id="m-sync">-</b></span>
+</header>
+<main>
+  <canvas id="tl"></canvas>
+  <div class="controls">
+    <button data-step="-10000">-10k</button><button data-step="-100">-100</button><button data-step="-1">-1</button>
+    <input id="slider" type="range" min="0" max="0" value="0">
+    <button data-step="1">+1</button><button data-step="100">+100</button><button data-step="10000">+10k</button>
+    <button id="live" class="on" title="Follow the newest events">Live</button>
+  </div>
+  <div class="readout" id="readout">No data yet. Start an agent (or <span class="mono">edge-agent --simulate</span>) pointed at this store.</div>
+
+  <div class="grid">
+    <section><h2>CAN signals</h2><div class="scroll" id="signals"></div></section>
+    <section><h2>Alerts at this point</h2><div class="scroll" id="alerts"></div></section>
+    <section><h2>CAN ids</h2><div class="scroll" id="can"></div></section>
+    <section><h2>Kernel drops</h2><div class="scroll" id="drops"></div></section>
+    <section><h2>Processes and connections</h2><div class="scroll" id="procs"></div></section>
+    <section><h2>Events before cursor</h2><div class="scroll" id="events"></div></section>
+    <section class="wide">
+      <h2>Counterfactual replay</h2>
+      <div class="row">Replay events <input id="cf-from" type="number" min="0" style="width:120px"> to <input id="cf-to" type="number" min="0" style="width:120px">
+        with warm-up <input id="cf-warm" type="number" min="0" value="10000" style="width:100px"> events under the rules below.
+        <button id="cf-run">Run</button> <span id="cf-status" class="stat"></span></div>
+      <textarea id="cf-rules" class="mono" spellcheck="false"></textarea>
+      <div class="grid" style="margin-top:8px">
+        <div><h2>Only with production rules</h2><div id="cf-base" class="scroll"></div></div>
+        <div><h2>Only with edited rules</h2><div id="cf-cand" class="scroll"></div></div>
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const KIND = {1: "CAN", 2: "drop", 3: "syscall", 4: "agent stats"};
+let gw = null, len = 0, timeline = null, cursor = 0, live = true, busy = false, pendingSeek = null, monoToWall = 0;
+
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const fmtN = (n) => Number(n).toLocaleString();
+const hex = (n, w = 3) => "0x" + (n >>> 0).toString(16).toUpperCase().padStart(w, "0");
+const canKey = (k) => (k & 0x80000000) ? hex(k & 0x1FFFFFFF, 8) + " ext" : hex(k);
+const secs = (ns) => (ns / 1e9).toFixed(3) + " s";
+function table(head, rows, opts = {}) {
+  if (!rows.length) return `<div class="empty">${opts.empty || "Nothing recorded yet."}</div>`;
+  const th = head.map((h) => `<th class="${h.endsWith("#") ? "num" : ""}">${h.replace(/#$/, "")}</th>`).join("");
+  return `<table><thead><tr>${th}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
+}
+async function api(path, init) {
+  const r = await fetch(path, init);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function alertText(a) {
+  const k = a.kind, t = Object.keys(k)[0], v = k[t];
+  switch (t) {
+    case "Syscall": return [`${v.high_priority ? "High-priority syscall" : "Syscall"} ${v.nr}${v.uid_mismatch ? " (wrong UID)" : ""}`, `${esc(v.comm)} pid ${v.pid}`];
+    case "ConnectDenied": return ["Connect to unapproved address", `${esc(v.comm)} pid ${v.pid} → ${esc(v.dest)}`];
+    case "DropBurst": return ["Drop burst", `if ${v.ifindex}: ${v.drops} drops in ${(v.window_ns / 1e6).toFixed(0)} ms`];
+    case "SignalOutOfRange": return ["Signal out of range", `${esc(v.signal)} = ${v.value} (allowed ${v.min} to ${v.max})`];
+    case "CanTimeout": return ["CAN id silent", `${canKey(v.can_key)} silent ${(v.silent_ns / 1e6).toFixed(0)} ms`];
+    case "SequenceGap": return ["Missing sequence ids", `${v.missing} events shed or lost after the kernel`];
+  }
+  return [t, ""];
+}
+function alertRows(list) {
+  return list.map((a) => {
+    const [title, detail] = alertText(a);
+    return `<tr class="click" data-index="${a.index + 1}" title="Kernel time ${secs(a.key.timestamp_ns)}: click to jump here"><td class="warn">${title}</td><td class="wrap">${detail}</td><td class="num mono">#${fmtN(a.index)}</td></tr>`;
+  });
+}
+
+function drawTimeline() {
+  const c = $("tl"), dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext("2d");
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+  if (!timeline || !len) return;
+  const x = (i) => (i / len) * (w - 2) + 1;
+  const pts = timeline.points;
+  // Per-interval activity: deltas between consecutive cumulative points.
+  let prev = {index: 0, can_frames: 0, skb_drops: 0, syscall_alerts: 0, alerts_total: 0};
+  const segs = pts.map((p) => { const s = {from: prev.index, to: p.index, can: p.can_frames - prev.can_frames, drops: p.skb_drops - prev.skb_drops, alerts: p.alerts_total - prev.alerts_total}; prev = p; return s; });
+  const maxDropRate = Math.max(1e-9, ...segs.map((s) => s.drops / Math.max(1, s.to - s.from)));
+  const base = h - 18;
+  for (const s of segs) {
+    const x0 = x(s.from), x1 = Math.max(x0 + 1, x(s.to));
+    g.fillStyle = "rgba(79,143,214,0.35)";
+    g.fillRect(x0, base - 40, x1 - x0 - 0.5, 40);
+    const dr = s.drops / Math.max(1, s.to - s.from) / maxDropRate;
+    if (s.drops) { g.fillStyle = "rgba(224,102,79,0.85)"; g.fillRect(x0, base - 40 - dr * 40, x1 - x0 - 0.5, dr * 40); }
+  }
+  g.fillStyle = "#f2b84b";
+  for (const a of timeline.alerts) { const ax = x(a.index); g.fillRect(ax - 1, 6, 2, 12); }
+  g.fillStyle = "#8a93a3"; g.font = "11px ui-sans-serif, system-ui";
+  g.fillText("activity per snapshot interval (blue), drop rate (red), alerts (amber)", 6, h - 4);
+  const cx = x(cursor);
+  g.fillStyle = "#5aa9ff"; g.fillRect(cx - 1, 0, 2, h);
+}
+
+function render(res) {
+  const s = res.state;
+  cursor = res.seek.index; len = res.len; monoToWall = res.mono_to_wall_ns;
+  $("slider").max = len; $("slider").value = cursor;
+  const k = s.last_key;
+  const wall = k ? new Date((k.timestamp_ns + monoToWall) / 1e6).toISOString().replace("T", " ").replace("Z", " UTC") : "-";
+  const from = res.seek.snapshot == null ? "cursor" : `snapshot #${fmtN(res.seek.snapshot)}`;
+  $("readout").innerHTML = `Event <b>${fmtN(cursor)}</b> of ${fmtN(len)} · epoch ${s.epoch} · kernel time <b>${k ? secs(k.timestamp_ns) : "-"}</b> · wall clock <b>${wall}</b> · rebuilt from ${from} + ${fmtN(res.seek.replayed)} deltas in <b>${res.seek_ms.toFixed(1)} ms</b>`;
+
+  const now = k ? k.timestamp_ns : 0;
+  $("signals").innerHTML = table(["Signal", "Value#", "Unit", "Age#"], Object.entries(s.signals).map(([n, v]) =>
+    `<tr><td>${esc(n)}</td><td class="num mono ${s.derived.signals_out_of_range.includes(n) ? "bad" : ""}">${Number(v.value).toFixed(2)}</td><td>${esc(v.unit)}</td><td class="num mono">${((now - v.ts) / 1e6).toFixed(0)} ms</td></tr>`),
+    {empty: "No decoded signals (no CAN frames matching the DBC yet)."});
+  const canRows = [];
+  for (const [ifx, ids] of Object.entries(s.can)) for (const [id, f] of Object.entries(ids)) {
+    const silent = s.derived.can_timed_out.includes(Number(id));
+    canRows.push(`<tr><td class="mono">if ${ifx}</td><td class="mono ${silent ? "bad" : ""}">${canKey(Number(id))}</td><td class="num mono">${fmtN(f.count)}</td><td class="num mono">${(f.period_ns / 1e6).toFixed(2)} ms</td><td class="mono">${f.data.map((b) => b.toString(16).padStart(2, "0")).join(" ")}</td></tr>`);
+  }
+  $("can").innerHTML = table(["If", "Id", "Frames#", "Period#", "Last data"], canRows, {empty: "No CAN frames captured."});
+  $("drops").innerHTML = table(["If", "Total#", "By reason (enum skb_drop_reason)"], Object.entries(s.drops).map(([ifx, d]) =>
+    `<tr><td class="mono">if ${ifx}</td><td class="num mono ${s.derived.drop_burst_active.includes(Number(ifx)) ? "bad" : ""}">${fmtN(d.total)}</td><td class="mono">${Object.entries(d.by_reason).map(([r, n]) => `${r}: ${fmtN(n)}`).join(" · ")}</td></tr>`),
+    {empty: "No kernel drops recorded."});
+  const procRows = Object.entries(s.processes).map(([pid, p]) => {
+    const socks = Object.entries(s.sockets[pid] || {}).map(([d, st]) => `${esc(d)} (${st.denied} denied)`).join(", ");
+    return `<tr><td class="mono">${pid}</td><td>${esc(p.comm)}</td><td class="mono">${p.uid}</td><td class="mono">${Object.entries(p.alerts_by_syscall).map(([nr, n]) => `${nr}×${n}`).join(" ")}</td><td class="bad wrap">${socks}</td></tr>`;
+  });
+  $("procs").innerHTML = table(["Pid", "Comm", "Uid", "Flagged syscalls", "Denied connects"], procRows, {empty: "No security events recorded."});
+  const al = [...s.derived.alerts].reverse();
+  $("alerts").innerHTML = table(["Alert", "Detail", "Event#"], alertRows(al), {empty: "No alerts up to this point."});
+  drawTimeline();
+  loadEvents();
+}
+
+async function loadEvents() {
+  if (!gw) return;
+  const from = Math.max(0, cursor - 25);
+  const evs = await api(`/api/gateways/${gw}/events?from=${from}&limit=${cursor - from}`);
+  $("events").innerHTML = table(["#", "Kernel time#", "Kind", "If", "Code", "Data"], evs.reverse().map((e) =>
+    `<tr><td class="num mono">${fmtN(e.index)}</td><td class="num mono">${secs(e.timestamp_ns)}</td><td class="${e.kind === 2 ? "bad" : e.kind === 3 ? "warn" : ""}">${KIND[e.kind] || e.kind}</td><td class="mono">${e.ifindex}</td><td class="mono">${e.kind === 1 ? canKey(e.code | ((e.flags & 1) ? 0x80000000 : 0)) : e.code}</td><td class="mono">${e.data.slice(0, 24)}${e.data.length > 24 ? "…" : ""}</td></tr>`),
+    {empty: "Cursor is at the start of the log."});
+}
+
+async function seek(params) {
+  if (busy) { pendingSeek = params; return; }
+  busy = true;
+  try { render(await api(`/api/gateways/${gw}/state?${params}`)); }
+  catch (e) { $("readout").textContent = "Seek failed: " + e.message; }
+  busy = false;
+  if (pendingSeek) { const p = pendingSeek; pendingSeek = null; seek(p); }
+}
+const seekIndex = (i) => { setLive(false); seek(`index=${Math.max(0, Math.min(len, Math.round(i)))}`); };
+function setLive(on) { live = on; $("live").classList.toggle("on", on); }
+
+async function refreshGateways() {
+  const list = await api("/api/gateways");
+  const sel = $("gw");
+  const ids = list.map((g) => g.id);
+  if (sel.options.length !== ids.length) sel.innerHTML = ids.map((id) => `<option value="${id}">${id}</option>`).join("");
+  if (!gw && ids.length) { gw = ids[0]; sel.value = gw; }
+  const g = list.find((x) => x.id === gw);
+  if (g) {
+    $("m-events").textContent = fmtN(g.events); $("m-pending").textContent = fmtN(g.pending);
+    $("m-lost").textContent = fmtN(g.meta.kernel_lost); $("m-shed").textContent = fmtN(g.meta.shed);
+    $("m-late").textContent = fmtN(g.meta.late_events);
+    $("m-lost").className = g.meta.kernel_lost ? "bad" : "";
+  }
+  const m = await api("/api/metrics");
+  $("m-sync").textContent = m.sync_latency.samples ? m.sync_latency.p99_ms.toFixed(1) + " ms" : "-";
+}
+
+async function tick() {
+  try {
+    await refreshGateways();
+    if (gw) {
+      timeline = await api(`/api/gateways/${gw}/timeline`);
+      len = timeline.len;
+      if (!$("cf-to").value) { $("cf-from").value = 0; $("cf-to").value = len; }
+      if (live) await seek("");
+      else drawTimeline();
+    }
+  } catch (e) { console.error(e); }
+}
+
+$("gw").onchange = (e) => { gw = e.target.value; $("cf-to").value = ""; setLive(true); tick(); };
+$("slider").oninput = (e) => seekIndex(Number(e.target.value));
+document.querySelectorAll("[data-step]").forEach((b) => b.onclick = () => seekIndex(cursor + Number(b.dataset.step)));
+$("live").onclick = () => { setLive(!live); if (live) tick(); };
+const tlSeek = (e) => { const r = $("tl").getBoundingClientRect(); seekIndex(((e.clientX - r.left) / r.width) * len); };
+$("tl").onmousedown = (e) => { tlSeek(e); const mv = (ev) => tlSeek(ev); window.addEventListener("mousemove", mv); window.addEventListener("mouseup", () => window.removeEventListener("mousemove", mv), {once: true}); };
+document.addEventListener("click", (e) => { const tr = e.target.closest("tr[data-index]"); if (tr) seekIndex(Number(tr.dataset.index)); });
+window.addEventListener("keydown", (e) => {
+  if (e.target.matches("input, textarea, select")) return;
+  const step = e.shiftKey ? 1000 : 1;
+  if (e.key === "ArrowLeft") seekIndex(cursor - step);
+  if (e.key === "ArrowRight") seekIndex(cursor + step);
+});
+window.addEventListener("resize", drawTimeline);
+
+$("cf-run").onclick = async () => {
+  $("cf-status").textContent = "Replaying…";
+  try {
+    const rules = JSON.parse($("cf-rules").value);
+    const t0 = performance.now();
+    const rep = await api(`/api/gateways/${gw}/counterfactual`, {method: "POST", headers: {"content-type": "application/json"},
+      body: JSON.stringify({from: Number($("cf-from").value), to: Number($("cf-to").value), warmup: Number($("cf-warm").value), rules})});
+    $("cf-status").textContent = `${fmtN(rep.range[1] - rep.range[0])} events in ${(performance.now() - t0).toFixed(0)} ms · production ${rep.baseline_alerts.length} alerts, edited ${rep.candidate_alerts.length} alerts`;
+    $("cf-base").innerHTML = table(["Alert", "Detail", "Event#"], alertRows(rep.only_baseline), {empty: "None: the edited rules raise everything production raised."});
+    $("cf-cand").innerHTML = table(["Alert", "Detail", "Event#"], alertRows(rep.only_candidate), {empty: "None: the edited rules raise nothing new."});
+  } catch (e) { $("cf-status").textContent = "Failed: " + e.message; }
+};
+api("/api/rules").then((r) => $("cf-rules").value = JSON.stringify(r, null, 2));
+
+tick();
+setInterval(() => { if (live) tick(); }, 1000);
+</script>
+</body>
+</html>

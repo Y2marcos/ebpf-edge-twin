@@ -1,0 +1,346 @@
+//! The pure transition function `S_t = f(S_{t-1}, E_t)`.
+//!
+//! [`Twin::apply`] reads nothing but its arguments: no clocks, no I/O, no
+//! randomness, no hash-map iteration. Time inside the twin is the kernel
+//! timestamp carried by the events themselves.
+
+use crate::dbc::Dbc;
+use crate::state::*;
+use edge_common::{agent_stats, alert_flags, alert_payload, can_flags, drop_flags, kind, StoredEvent};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Anomaly-detection configuration. Part of the transition function's input, so
+/// changing it and replaying the same log answers "what would the new rules
+/// have flagged?" (counterfactual testing).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rules {
+    pub drop_burst: Option<DropBurstRule>,
+    /// Explicit limits per "Message.Signal"; these win over DBC ranges.
+    pub signal_limits: BTreeMap<String, Limit>,
+    /// Also alert when a signal leaves the [min|max] range declared in the DBC.
+    pub use_dbc_ranges: bool,
+    /// Re-arm a signal alert only after the value is back inside the range by
+    /// this fraction of the range width (stops flapping at the boundary).
+    pub signal_hysteresis: f64,
+    /// CAN key (bit 31 = extended) -> max silence in ns before a timeout alert.
+    pub can_timeouts: BTreeMap<u32, u64>,
+    /// Syscall NRs whose kernel alerts are accepted as benign (counterfactual
+    /// allowlist changes are tested this way before shipping new probe policy).
+    pub ignore_syscalls: Vec<u32>,
+    /// Raise a `SequenceGap` alert (checked at each agent stats marker) when at
+    /// least this many more ids are missing than the agent explained.
+    pub seq_gap_threshold: Option<u64>,
+    /// Raise a `KernelLoss` alert when ring-buffer losses grow by this much.
+    pub kernel_loss_threshold: Option<u64>,
+    /// Size of the retained alert history inside the state.
+    pub max_alerts: usize,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            drop_burst: Some(DropBurstRule { window_ns: 1_000_000_000, max_drops: 100 }),
+            signal_limits: BTreeMap::new(),
+            use_dbc_ranges: true,
+            signal_hysteresis: 0.05,
+            can_timeouts: BTreeMap::new(),
+            ignore_syscalls: Vec::new(),
+            seq_gap_threshold: Some(1),
+            kernel_loss_threshold: Some(1),
+            max_alerts: 256,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DropBurstRule {
+    pub window_ns: u64,
+    pub max_drops: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    pub min: f64,
+    pub max: f64,
+}
+
+/// The twin definition: signal decoder + rules. Cheap to clone.
+#[derive(Clone, Debug, Default)]
+pub struct Twin {
+    pub dbc: Arc<Dbc>,
+    pub rules: Arc<Rules>,
+}
+
+impl Twin {
+    pub fn new(dbc: Dbc, rules: Rules) -> Self {
+        Self { dbc: Arc::new(dbc), rules: Arc::new(rules) }
+    }
+
+    pub fn with_rules(&self, rules: Rules) -> Self {
+        Self { dbc: self.dbc.clone(), rules: Arc::new(rules) }
+    }
+
+    /// Apply one event. Alerts are also appended to the bounded history in
+    /// `state.derived.alerts`.
+    pub fn apply(&self, s: &mut TwinState, e: &StoredEvent) {
+        let mut out = Vec::new();
+        self.apply_collect(s, e, &mut out);
+        for a in out {
+            s.derived.alerts.push_back(a);
+            while s.derived.alerts.len() > self.rules.max_alerts {
+                s.derived.alerts.pop_front();
+            }
+        }
+    }
+
+    /// Apply one event and hand every alert it raises to `out` (in addition to
+    /// counting it in the state). Used by counterfactual replay.
+    pub fn apply_collect(&self, s: &mut TwinState, e: &StoredEvent, out: &mut Vec<Alert>) {
+        let key = e.key();
+        let index = s.applied;
+        let ev = &e.ev;
+        let now = ev.timestamp_ns;
+        let before = out.len();
+
+        if s.last_key.is_none() || e.epoch != s.epoch {
+            // New epoch: kernel time and sequence ids restarted. Time-based
+            // detector windows from the old epoch are meaningless now.
+            s.epoch = e.epoch;
+            s.seq = SeqTracker::default();
+            s.can_last_seen.clear();
+            s.derived.drop_windows.clear();
+            s.derived.drop_burst_active.clear();
+            s.derived.can_timed_out.clear();
+            s.derived.reported_missing = 0;
+            s.derived.reported_kernel_lost = 0;
+            s.edge = EdgeCounters::default();
+        }
+        if !ev.is_synthetic() {
+            s.seq.observe(ev.seq_id);
+        }
+
+        match ev.kind {
+            kind::CAN_FRAME => self.on_can(s, e, index, out),
+            kind::SKB_DROP => self.on_drop(s, e, index, out),
+            kind::SYSCALL_ALERT => self.on_syscall(s, e, index, out),
+            kind::AGENT_STATS => self.on_agent_stats(s, e, index, out),
+            _ => s.counts.unknown += 1,
+        }
+
+        self.check_can_timeouts(s, e, index, now, out);
+
+        s.derived.alerts_total += (out.len() - before) as u64;
+        s.applied += 1;
+        s.last_key = Some(key);
+    }
+
+    fn on_can(&self, s: &mut TwinState, e: &StoredEvent, index: u64, out: &mut Vec<Alert>) {
+        let ev = &e.ev;
+        s.counts.can_frames += 1;
+        let can_key = ev.can_key();
+        let frame = s.can.entry(ev.ifindex).or_default().entry(can_key).or_default();
+        if frame.count > 0 && ev.timestamp_ns > frame.last_ts {
+            let dt = ev.timestamp_ns - frame.last_ts;
+            // EWMA with alpha = 1/8, integer only (deterministic everywhere).
+            frame.period_ns = if frame.period_ns == 0 { dt } else { frame.period_ns - frame.period_ns / 8 + dt / 8 };
+        }
+        frame.last_ts = ev.timestamp_ns;
+        frame.count += 1;
+        frame.flags = ev.flags;
+        frame.data.clear();
+        frame.data.extend_from_slice(ev.data());
+        s.can_last_seen.insert(can_key, ev.timestamp_ns);
+        // The id is alive again, so it may time out again later.
+        s.derived.can_timed_out.remove(&can_key);
+
+        if ev.flags & (can_flags::RTR | can_flags::ERR) != 0 {
+            return;
+        }
+        let Some(msg) = self.dbc.message(can_key) else { return };
+        for (sig, value) in msg.decode(ev.data()) {
+            let name = format!("{}.{}", msg.name, sig.name);
+            let limit = self.rules.signal_limits.get(&name).copied().or_else(|| {
+                (self.rules.use_dbc_ranges && sig.has_range()).then_some(Limit { min: sig.min, max: sig.max })
+            });
+            if let Some(l) = limit {
+                let outside = value < l.min || value > l.max;
+                let margin = (l.max - l.min) * self.rules.signal_hysteresis;
+                let well_inside = value >= l.min + margin && value <= l.max - margin;
+                if outside && s.derived.signals_out_of_range.insert(name.clone()) {
+                    out.push(Alert {
+                        key: e.key(),
+                        index,
+                        kind: AlertKind::SignalOutOfRange { signal: name.clone(), value, min: l.min, max: l.max },
+                    });
+                } else if well_inside {
+                    s.derived.signals_out_of_range.remove(&name);
+                }
+            }
+            let sv = s.signals.entry(name).or_default();
+            sv.value = value;
+            sv.ts = ev.timestamp_ns;
+            sv.can_key = can_key;
+            if sv.unit != sig.unit {
+                sv.unit = sig.unit.clone();
+            }
+        }
+    }
+
+    fn on_drop(&self, s: &mut TwinState, e: &StoredEvent, index: u64, out: &mut Vec<Alert>) {
+        let ev = &e.ev;
+        s.counts.skb_drops += 1;
+        let c = s.drops.entry(ev.ifindex).or_default();
+        c.total += 1;
+        *c.by_reason.entry(ev.code).or_default() += 1;
+        if let Some(proto) = l3_protocol(ev) {
+            *c.by_protocol.entry(proto).or_default() += 1;
+        }
+        c.last_ts = ev.timestamp_ns;
+
+        if let Some(rule) = self.rules.drop_burst {
+            let w = s.derived.drop_windows.entry(ev.ifindex).or_default();
+            w.push_back(ev.timestamp_ns);
+            while let Some(&front) = w.front() {
+                if ev.timestamp_ns.saturating_sub(front) > rule.window_ns {
+                    w.pop_front();
+                } else {
+                    break;
+                }
+            }
+            // The window never needs more than max_drops + 1 entries.
+            while w.len() > rule.max_drops as usize + 1 {
+                w.pop_front();
+            }
+            let over = w.len() > rule.max_drops as usize;
+            if over && s.derived.drop_burst_active.insert(ev.ifindex) {
+                out.push(Alert {
+                    key: e.key(),
+                    index,
+                    kind: AlertKind::DropBurst { ifindex: ev.ifindex, drops: w.len() as u32, window_ns: rule.window_ns },
+                });
+            } else if !over {
+                s.derived.drop_burst_active.remove(&ev.ifindex);
+            }
+        }
+    }
+
+    fn on_syscall(&self, s: &mut TwinState, e: &StoredEvent, index: u64, out: &mut Vec<Alert>) {
+        let ev = &e.ev;
+        s.counts.syscall_alerts += 1;
+        let (comm, uid) = alert_identity(ev);
+        let p = s.processes.entry(ev.pid).or_default();
+        if p.first_seen == 0 {
+            p.first_seen = ev.timestamp_ns;
+        }
+        p.last_seen = ev.timestamp_ns;
+        if p.comm != comm {
+            p.comm = comm.clone();
+        }
+        p.uid = uid;
+        *p.alerts_by_syscall.entry(ev.code).or_default() += 1;
+
+        if ev.flags & alert_flags::CONNECT_DENIED != 0 {
+            let dest = sockaddr_to_string(ev).unwrap_or_else(|| "?".into());
+            let sock = s.sockets.entry(ev.pid).or_default().entry(dest.clone()).or_default();
+            sock.attempts += 1;
+            sock.denied += 1;
+            sock.last_ts = ev.timestamp_ns;
+            out.push(Alert { key: e.key(), index, kind: AlertKind::ConnectDenied { pid: ev.pid, comm, dest } });
+            return;
+        }
+        if self.rules.ignore_syscalls.contains(&ev.code) {
+            return;
+        }
+        out.push(Alert {
+            key: e.key(),
+            index,
+            kind: AlertKind::Syscall {
+                pid: ev.pid,
+                comm,
+                nr: ev.code,
+                uid_mismatch: ev.flags & alert_flags::UID_MISMATCH != 0,
+                high_priority: ev.flags & alert_flags::HIGH_PRIORITY != 0,
+            },
+        });
+    }
+
+    fn on_agent_stats(&self, s: &mut TwinState, e: &StoredEvent, index: u64, out: &mut Vec<Alert>) {
+        let ev = &e.ev;
+        s.counts.agent_stats += 1;
+        if (ev.payload_len as usize) < agent_stats::LEN {
+            return;
+        }
+        s.edge = EdgeCounters {
+            kernel_lost: ev.payload_u64(agent_stats::KERNEL_LOST),
+            shed: ev.payload_u64(agent_stats::SHED),
+            wal_dropped: ev.payload_u64(agent_stats::WAL_DROPPED),
+        };
+        if let Some(th) = self.rules.kernel_loss_threshold {
+            if s.edge.kernel_lost >= s.derived.reported_kernel_lost + th.max(1) {
+                out.push(Alert { key: e.key(), index, kind: AlertKind::KernelLoss { lost: s.edge.kernel_lost } });
+                s.derived.reported_kernel_lost = s.edge.kernel_lost;
+            }
+        }
+        // Gaps are judged at batch boundaries, where the agent's counters
+        // account for everything it shed inside the batch.
+        if let Some(th) = self.rules.seq_gap_threshold {
+            let explained = s.edge.explained_gaps();
+            let unexplained = s.seq.missing().saturating_sub(explained);
+            if unexplained >= s.derived.reported_missing + th.max(1) {
+                out.push(Alert {
+                    key: e.key(),
+                    index,
+                    kind: AlertKind::SequenceGap { missing: s.seq.missing(), explained },
+                });
+                s.derived.reported_missing = unexplained;
+            }
+        }
+    }
+
+    fn check_can_timeouts(&self, s: &mut TwinState, e: &StoredEvent, index: u64, now: u64, out: &mut Vec<Alert>) {
+        for (&can_key, &timeout) in &self.rules.can_timeouts {
+            let Some(&last) = s.can_last_seen.get(&can_key) else { continue };
+            let silent = now.saturating_sub(last);
+            if silent > timeout && s.derived.can_timed_out.insert(can_key) {
+                out.push(Alert { key: e.key(), index, kind: AlertKind::CanTimeout { can_key, silent_ns: silent } });
+            }
+        }
+    }
+}
+
+/// Comm and UID recorded by the syscall probe.
+pub fn alert_identity(ev: &edge_common::TelemetryEvent) -> (String, u32) {
+    let c = &ev.payload[alert_payload::COMM..alert_payload::COMM + alert_payload::COMM_LEN];
+    let end = c.iter().position(|&b| b == 0).unwrap_or(c.len());
+    let comm = String::from_utf8_lossy(&c[..end]).into_owned();
+    let uid = u32::from_le_bytes(ev.payload[alert_payload::UID..alert_payload::UID + 4].try_into().unwrap());
+    (comm, uid)
+}
+
+/// Render the `sockaddr` captured for a denied connect as "ip:port".
+pub fn sockaddr_to_string(ev: &edge_common::TelemetryEvent) -> Option<String> {
+    let sa = &ev.payload[alert_payload::SOCKADDR..alert_payload::SOCKADDR + alert_payload::SOCKADDR_LEN];
+    let family = u16::from_le_bytes([sa[0], sa[1]]);
+    let port = u16::from_be_bytes([sa[2], sa[3]]);
+    match family {
+        2 => Some(format!("{}.{}.{}.{}:{port}", sa[4], sa[5], sa[6], sa[7])), // AF_INET
+        10 => Some(format!("[ipv6]:{port}")), // AF_INET6: address does not fit in 16 bytes
+        _ => None,
+    }
+}
+
+/// L3 protocol of a dropped packet, read from the IP version nibble when the
+/// probe captured the network header.
+fn l3_protocol(ev: &edge_common::TelemetryEvent) -> Option<u16> {
+    if ev.flags & drop_flags::L3_PAYLOAD == 0 || ev.payload_len == 0 {
+        return None;
+    }
+    match ev.payload[0] >> 4 {
+        4 => Some(0x0800),
+        6 => Some(0x86DD),
+        _ => Some(0),
+    }
+}

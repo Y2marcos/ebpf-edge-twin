@@ -1,0 +1,20 @@
+[Unit]
+Description=eBPF edge gateway agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/edge-agent --config /etc/edge-agent/agent.toml
+Restart=always
+RestartSec=2
+# Loading BPF programs, attaching tc filters and reading kernel BTF.
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_SYS_ADMIN
+StateDirectory=edge-agent
+ProtectSystem=strict
+ReadWritePaths=/var/lib/edge-agent
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

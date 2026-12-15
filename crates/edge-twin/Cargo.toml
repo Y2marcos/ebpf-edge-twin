@@ -1,0 +1,15 @@
+[package]
+name = "edge-twin"
+description = "Deterministic, pure digital-twin state machine with snapshot + delta time travel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+edge-common = { workspace = true, features = ["std"] }
+serde = { workspace = true }
+postcard = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

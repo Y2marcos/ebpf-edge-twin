@@ -1,0 +1,21 @@
+[package]
+name = "edge-common"
+description = "Types shared by the eBPF probes, the edge agent, the event store and the twin."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Host-side helpers (wire codec, ordering keys). Off for the no_std eBPF build.
+std = ["dep:serde", "dep:crc32fast"]
+# `aya::Pod` impls so the agent can write the shared map value types.
+aya = ["std", "dep:aya"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+aya = { version = "0.16", optional = true, default-features = false }
+crc32fast = { workspace = true, optional = true }
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,13 @@
+{
+  "drop_burst": { "window_ns": 1000000000, "max_drops": 100 },
+  "use_dbc_ranges": true,
+  "signal_hysteresis": 0.05,
+  "signal_limits": {
+    "EngineData.EngineSpeed": { "min": 0, "max": 6500 }
+  },
+  "can_timeouts": { "416": 500000000 },
+  "ignore_syscalls": [],
+  "seq_gap_threshold": 1,
+  "kernel_loss_threshold": 1,
+  "max_alerts": 256
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Edge gateway event store and time-travel twin
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/edge-store --listen 0.0.0.0:7070 --data /var/lib/edge-store --dbc /etc/edge-store/gateway.dbc --rules /etc/edge-store/rules.json
+Restart=always
+DynamicUser=yes
+StateDirectory=edge-store
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,247 @@
+//! The twin's state. Only ordered containers (`BTreeMap`, `VecDeque`) are used so
+//! that serialisation, hashing and iteration are identical on every replay.
+
+use edge_common::EventKey;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TwinState {
+    /// Number of log events applied so far, i.e. the log index this state is "at".
+    pub applied: u64,
+    pub last_key: Option<EventKey>,
+    pub epoch: u32,
+    pub seq: SeqTracker,
+    /// ifindex -> CAN key -> last frame.
+    pub can: BTreeMap<u32, BTreeMap<u32, CanFrameState>>,
+    /// CAN key -> last time it was seen on any interface (current epoch).
+    pub can_last_seen: BTreeMap<u32, u64>,
+    /// "Message.Signal" -> last decoded value.
+    pub signals: BTreeMap<String, SignalValue>,
+    /// ifindex -> drop counters.
+    pub drops: BTreeMap<u32, DropCounters>,
+    /// pid -> what the twin knows about the process (from security events).
+    pub processes: BTreeMap<u32, ProcessState>,
+    /// pid -> "ip:port" -> outbound connection attempts.
+    pub sockets: BTreeMap<u32, BTreeMap<String, SocketState>>,
+    pub counts: KindCounts,
+    /// Loss counters reported by the agent for the current epoch.
+    pub edge: EdgeCounters,
+    /// Rule-dependent state. Everything above depends only on the events.
+    pub derived: Derived,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeCounters {
+    pub kernel_lost: u64,
+    pub shed: u64,
+    pub wal_dropped: u64,
+}
+
+impl EdgeCounters {
+    /// Sequence ids the agent knowingly never delivered.
+    pub fn explained_gaps(&self) -> u64 {
+        self.shed + self.wal_dropped
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindCounts {
+    pub can_frames: u64,
+    pub skb_drops: u64,
+    pub syscall_alerts: u64,
+    pub agent_stats: u64,
+    pub unknown: u64,
+}
+
+/// Detects holes in the kernel sequence ids of the current epoch. Ids are
+/// assigned only after a successful ring-buffer reserve, so a hole means the
+/// event was dropped after the kernel: edge load shedding or WAL overflow.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeqTracker {
+    pub first: Option<u64>,
+    pub max: u64,
+    pub seen: u64,
+}
+
+impl SeqTracker {
+    pub fn observe(&mut self, seq: u64) {
+        match self.first {
+            None => {
+                self.first = Some(seq);
+                self.max = seq;
+            }
+            Some(f) => {
+                if seq < f {
+                    self.first = Some(seq);
+                }
+                self.max = self.max.max(seq);
+            }
+        }
+        self.seen += 1;
+    }
+
+    /// Sequence ids not (yet) observed between the first and highest id.
+    pub fn missing(&self) -> u64 {
+        match self.first {
+            None => 0,
+            Some(f) => (self.max - f + 1).saturating_sub(self.seen),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanFrameState {
+    pub last_ts: u64,
+    pub count: u64,
+    pub flags: u8,
+    pub data: Vec<u8>,
+    /// Exponentially weighted mean inter-arrival time (ns), integer maths only.
+    pub period_ns: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignalValue {
+    pub value: f64,
+    pub unit: String,
+    pub ts: u64,
+    pub can_key: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropCounters {
+    pub total: u64,
+    /// `enum skb_drop_reason` value -> count.
+    pub by_reason: BTreeMap<u32, u64>,
+    /// L3 protocol (host order, e.g. 0x0800) -> count.
+    pub by_protocol: BTreeMap<u16, u64>,
+    pub last_ts: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessState {
+    pub comm: String,
+    pub uid: u32,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    /// Syscall NR -> number of alerts.
+    pub alerts_by_syscall: BTreeMap<u32, u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketState {
+    pub attempts: u64,
+    pub denied: u64,
+    pub last_ts: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Derived {
+    /// Most recent alerts, bounded by `Rules::max_alerts`.
+    pub alerts: VecDeque<Alert>,
+    pub alerts_total: u64,
+    /// ifindex -> timestamps of drops inside the burst window.
+    pub drop_windows: BTreeMap<u32, VecDeque<u64>>,
+    pub drop_burst_active: BTreeSet<u32>,
+    pub signals_out_of_range: BTreeSet<String>,
+    pub can_timed_out: BTreeSet<u32>,
+    pub reported_missing: u64,
+    pub reported_kernel_lost: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Alert {
+    /// Key of the event that raised the alert.
+    pub key: EventKey,
+    /// Log index of that event.
+    pub index: u64,
+    pub kind: AlertKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AlertKind {
+    /// Kernel probe flagged a syscall outside the service's allowlist.
+    Syscall { pid: u32, comm: String, nr: u32, uid_mismatch: bool, high_priority: bool },
+    /// Outbound `connect()` to an address that is not allowed.
+    ConnectDenied { pid: u32, comm: String, dest: String },
+    /// More than `max_drops` kernel drops on one interface within `window_ns`.
+    DropBurst { ifindex: u32, drops: u32, window_ns: u64 },
+    /// A decoded CAN signal left its allowed range.
+    SignalOutOfRange { signal: String, value: f64, min: f64, max: f64 },
+    /// A watched CAN id went silent for longer than its timeout.
+    CanTimeout { can_key: u32, silent_ns: u64 },
+    /// Sequence ids are missing beyond what the agent reported as shed or
+    /// dropped: events were lost somewhere between the kernel and the store.
+    SequenceGap { missing: u64, explained: u64 },
+    /// The kernel ring buffer overflowed (reserve failures).
+    KernelLoss { lost: u64 },
+}
+
+impl AlertKind {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            AlertKind::Syscall { .. } => "syscall",
+            AlertKind::ConnectDenied { .. } => "connect_denied",
+            AlertKind::DropBurst { .. } => "drop_burst",
+            AlertKind::SignalOutOfRange { .. } => "signal_out_of_range",
+            AlertKind::CanTimeout { .. } => "can_timeout",
+            AlertKind::SequenceGap { .. } => "sequence_gap",
+            AlertKind::KernelLoss { .. } => "kernel_loss",
+        }
+    }
+
+    /// What the alert is about (for diffing counterfactual runs).
+    pub fn subject(&self) -> String {
+        match self {
+            AlertKind::Syscall { pid, nr, .. } => format!("pid {pid} nr {nr}"),
+            AlertKind::ConnectDenied { pid, dest, .. } => format!("pid {pid} -> {dest}"),
+            AlertKind::DropBurst { ifindex, .. } => format!("if {ifindex}"),
+            AlertKind::SignalOutOfRange { signal, .. } => signal.clone(),
+            AlertKind::CanTimeout { can_key, .. } => format!("0x{can_key:X}"),
+            AlertKind::SequenceGap { .. } => "seq".into(),
+            AlertKind::KernelLoss { .. } => "ringbuf".into(),
+        }
+    }
+}
+
+impl Alert {
+    pub fn fingerprint(&self) -> (EventKey, &'static str, String) {
+        (self.key, self.kind.tag(), self.kind.subject())
+    }
+}
+
+impl TwinState {
+    /// Stable 64-bit digest of the complete state (FNV-1a over the canonical
+    /// postcard encoding). Two replays that end in the same state have the same
+    /// digest on any machine.
+    pub fn digest(&self) -> u64 {
+        let bytes = postcard::to_stdvec(self).expect("state serialises");
+        fnv1a(&bytes)
+    }
+}
+
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seq_tracker_counts_holes_even_out_of_order() {
+        let mut t = SeqTracker::default();
+        for s in [10, 12, 11, 15] {
+            t.observe(s);
+        }
+        assert_eq!(t.missing(), 2); // 13, 14
+        t.observe(13);
+        t.observe(14);
+        assert_eq!(t.missing(), 0);
+    }
+}

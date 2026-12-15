@@ -1,0 +1,30 @@
+[package]
+name = "edge-probes"
+description = "Kernel-side eBPF programs (aya-ebpf, no_std): SocketCAN TC capture, kfree_skb drop tracing, syscall policy auditing."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR GPL-2.0-only"
+
+[dependencies]
+aya-ebpf = "0.3"
+edge-common = { path = "../crates/edge-common", default-features = false }
+
+[[bin]]
+name = "edge-probes"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 3
+debug = false
+panic = "abort"
+overflow-checks = false
+
+[profile.release]
+opt-level = 3
+debug = 2
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bpf_target_arch, values("x86_64", "aarch64", "arm", "riscv64", "powerpc64", "s390x", "mips", "loongarch64"))'] }

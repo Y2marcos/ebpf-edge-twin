@@ -1,0 +1,12 @@
+# Build with:  cargo +nightly build --release
+# (needs `rustup component add rust-src --toolchain nightly` and `bpf-linker` on PATH)
+[build]
+target = "bpfel-unknown-none"
+
+[unstable]
+build-std = ["core"]
+
+[target.bpfel-unknown-none]
+linker = "bpf-linker"
+# cpu v3: BPF_ATOMIC with BPF_FETCH (kernel >= 5.12) for the sequence counter.
+rustflags = ["-C", "debuginfo=2", "-C", "target-cpu=v3", "-C", "link-arg=--btf"]
