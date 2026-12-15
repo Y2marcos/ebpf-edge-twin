@@ -2,8 +2,9 @@
 //!
 //! Supports `BO_` messages and `SG_` signals with Intel (`@1`) and Motorola
 //! (`@0`) byte order, signed/unsigned values, factor/offset, min/max, unit, and
-//! simple multiplexing (`M` selector + `mN` signals). Everything else in a DBC
-//! file (`VAL_`, `CM_`, `BA_`, ...) is ignored.
+//! simple multiplexing (`M` selector + `mN` signals), and `VAL_` value
+//! descriptions ("Gear = Park"). Everything else in a DBC file (`CM_`, `BA_`,
+//! `VAL_TABLE_`, ...) is ignored.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,6 +23,9 @@ pub struct Signal {
     pub max: f64,
     pub unit: String,
     pub mux: Mux,
+    /// `VAL_` descriptions: raw value -> label.
+    #[serde(default)]
+    pub values: BTreeMap<i64, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +85,15 @@ impl Dbc {
                 let id = current.ok_or_else(|| err("SG_ outside of a BO_ block"))?;
                 let sig = parse_signal(rest).map_err(|m| err(&m))?;
                 dbc.messages.get_mut(&id).unwrap().signals.push(sig);
+            } else if let Some(rest) = line.strip_prefix("VAL_ ") {
+                current = None;
+                let (id, sig, values) = parse_values(rest).map_err(|m| err(&m))?;
+                let s = dbc
+                    .messages
+                    .get_mut(&id)
+                    .and_then(|m| m.signals.iter_mut().find(|s| s.name == sig))
+                    .ok_or_else(|| err(&format!("VAL_ for unknown signal {id} {sig}")))?;
+                s.values = values;
             } else if line.is_empty() || !raw.starts_with(char::is_whitespace) {
                 // Blank line or any other top-level keyword ends the BO_ block.
                 current = None;
@@ -141,7 +154,28 @@ fn parse_signal(rest: &str) -> Result<Signal, String> {
         None => (0.0, 0.0),
     };
     let unit = between(tail, '"', '"').unwrap_or("").to_string();
-    Ok(Signal { name, start_bit, length, little_endian, signed, factor, offset, min, max, unit, mux })
+    Ok(Signal { name, start_bit, length, little_endian, signed, factor, offset, min, max, unit, mux, values: BTreeMap::new() })
+}
+
+/// `VAL_ <message id> <signal> <raw> "<label>" ... ;`
+fn parse_values(rest: &str) -> Result<(u32, String, BTreeMap<i64, String>), String> {
+    let rest = rest.trim().trim_end_matches(';');
+    let (id, rest) = rest.trim().split_once(char::is_whitespace).ok_or("VAL_ missing signal")?;
+    let id: u32 = id.parse().map_err(|_| format!("bad message id '{id}'"))?;
+    let (sig, mut rest) = rest.trim().split_once(char::is_whitespace).ok_or("VAL_ missing values")?;
+    let mut values = BTreeMap::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let (raw, tail) = rest.split_once('"').ok_or("VAL_ expects <value> \"<label>\" pairs")?;
+        let raw: i64 = raw.trim().parse().map_err(|_| format!("bad VAL_ value '{}'", raw.trim()))?;
+        let (label, tail) = tail.split_once('"').ok_or("unterminated VAL_ label")?;
+        values.insert(raw, label.to_string());
+        rest = tail;
+    }
+    Ok((id, sig.to_string(), values))
 }
 
 fn between(s: &str, open: char, close: char) -> Option<&str> {
@@ -184,6 +218,20 @@ impl Signal {
             raw as f64
         };
         Some(v * self.factor + self.offset)
+    }
+
+    /// `VAL_` label for the signal's raw value in `data`, if one is defined.
+    pub fn label(&self, data: &[u8]) -> Option<&str> {
+        if self.values.is_empty() {
+            return None;
+        }
+        let raw = self.raw(data)?;
+        let v = if self.signed && self.length < 64 && raw & (1 << (self.length - 1)) != 0 {
+            raw as i64 - (1i64 << self.length)
+        } else {
+            raw as i64
+        };
+        self.values.get(&v).map(String::as_str)
     }
 
     /// True if DBC declares a usable physical range for this signal.
@@ -229,6 +277,7 @@ BO_ 2566848766 ExtStatus: 8 BMS
  SG_ PackI m1 : 8|16@1- (0.1,0) [-500|500] "A" Gateway
 
 CM_ SG_ 291 EngineSpeed "comment";
+VAL_ 2566848766 Page 0 "Cells" 1 "Pack" ;
 "#;
 
     #[test]
@@ -287,6 +336,20 @@ CM_ SG_ 291 EngineSpeed "comment";
         let v: Vec<_> = m.decode(&page1).collect();
         assert_eq!(v[1].0.name, "PackI");
         assert!((v[1].1 + 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn value_descriptions() {
+        let dbc = Dbc::parse(SAMPLE).unwrap();
+        let m = dbc.message(0x98FF_00FE).unwrap();
+        assert_eq!(m.signals[0].label(&[1u8, 0, 0]), Some("Pack"));
+        assert_eq!(m.signals[0].label(&[7u8, 0, 0]), None);
+        assert_eq!(m.signals[1].label(&[0u8, 0, 0]), None);
+        let (id, sig, v) = parse_values(r#"291 Gear -1 "Fault" 0 "Park" 3 "D ; rive" ;"#).unwrap();
+        assert_eq!((id, sig.as_str()), (291, "Gear"));
+        assert_eq!(v.get(&-1).map(String::as_str), Some("Fault"));
+        assert_eq!(v.get(&3).map(String::as_str), Some("D ; rive"));
+        assert!(Dbc::parse("VAL_ 9 Nope 0 \"x\" ;").is_err());
     }
 
     #[test]

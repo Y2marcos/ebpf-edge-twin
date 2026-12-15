@@ -11,6 +11,8 @@ pub struct TwinState {
     pub applied: u64,
     pub last_key: Option<EventKey>,
     pub epoch: u32,
+    /// Gateway CPU architecture (`edge_common::arch`), from agent stats.
+    pub arch: u8,
     pub seq: SeqTracker,
     /// ifindex -> CAN key -> last frame.
     pub can: BTreeMap<u32, BTreeMap<u32, CanFrameState>>,
@@ -103,6 +105,8 @@ pub struct CanFrameState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalValue {
     pub value: f64,
+    /// DBC `VAL_` description of the raw value, e.g. "Drive".
+    pub label: Option<String>,
     pub unit: String,
     pub ts: u64,
     pub can_key: u32,

@@ -10,6 +10,7 @@ BO_ 291 EngineData: 8 ECU
  SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|8000] "rpm" GATEWAY
  SG_ CoolantTemp : 16|8@1+ (1,-40) [-40|110] "degC" GATEWAY
  SG_ Throttle : 32|8@1+ (1,0) [0|100] "%" GATEWAY
+ SG_ Gear : 40|4@1+ (1,0) [0|7] "" GATEWAY
 
 BO_ 416 WheelSpeeds: 8 WHEELS
  SG_ FL : 0|16@1+ (0.01,0) [0|250] "km/h" GATEWAY
@@ -21,5 +22,8 @@ BO_ 2566848766 BMS_Status: 8 BMS
  SG_ Page M : 0|8@1+ (1,0) [0|1] "" GATEWAY
  SG_ CellVoltage m0 : 8|16@1+ (0.001,0) [2.5|4.2] "V" GATEWAY
  SG_ PackCurrent m1 : 8|16@1- (0.1,0) [-300|300] "A" GATEWAY
+
+VAL_ 291 Gear 0 "Park" 1 "Reverse" 2 "Neutral" 3 "Drive" ;
+VAL_ 2566848766 Page 0 "Cell voltages" 1 "Pack current" ;
 
 CM_ BO_ 2566848766 "29-bit extended id 0x18FF00FE (bit 31 marks extended in DBC)";

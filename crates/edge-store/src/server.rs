@@ -14,6 +14,7 @@ use edge_twin::{Rules, TwinState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,61 @@ pub struct Store {
     cfg: PartitionConfig,
     parts: Mutex<BTreeMap<u64, Arc<Mutex<Part>>>>,
     latency: Mutex<Latency>,
+    /// gateway id -> secret token. When set, only signed batches from listed
+    /// gateways are accepted.
+    tokens: Option<BTreeMap<u64, Vec<u8>>>,
+    pub(crate) counters: Counters,
+}
+
+/// Store-wide counters for /metrics.
+#[derive(Default)]
+pub(crate) struct Counters {
+    pub batches_ok: AtomicU64,
+    pub rejected_auth: AtomicU64,
+    pub rejected_decode: AtomicU64,
+    pub out_of_order: AtomicU64,
+    pub bytes_in: AtomicU64,
+}
+
+/// Outcome of one ingested batch, as seen by a transport.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ingested {
+    /// Applied, or a retransmission of an applied batch: acknowledge it.
+    Ack(Ack),
+    /// The batch sent before this one is missing: do not acknowledge.
+    OutOfOrder(u64),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IngestError {
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    #[error("bad batch: {0}")]
+    Decode(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Parse a tokens file: one `<gateway id hex> <token>` per line, `#` comments.
+pub fn parse_tokens(text: &str) -> anyhow::Result<BTreeMap<u64, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (gw, token) = line
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| anyhow::anyhow!("tokens line {}: expected '<gateway id> <token>'", i + 1))?;
+        let gw = u64::from_str_radix(gw.trim_start_matches("0x"), 16)
+            .map_err(|_| anyhow::anyhow!("tokens line {}: bad gateway id '{gw}'", i + 1))?;
+        let token = token.trim();
+        if token.len() < 16 {
+            anyhow::bail!("tokens line {}: token shorter than 16 characters", i + 1);
+        }
+        out.insert(gw, token.as_bytes().to_vec());
+    }
+    Ok(out)
 }
 
 struct Part {
@@ -81,7 +137,13 @@ impl Store {
                 parts.insert(id, Arc::new(Mutex::new(Part { p, last_ingest: Instant::now() })));
             }
         }
-        Ok(Self { root, cfg, parts: Mutex::new(parts), latency: Mutex::default() })
+        Ok(Self { root, cfg, parts: Mutex::new(parts), latency: Mutex::default(), tokens: None, counters: Counters::default() })
+    }
+
+    /// Require signed batches from these gateways only.
+    pub fn with_tokens(mut self, tokens: BTreeMap<u64, Vec<u8>>) -> Self {
+        self.tokens = Some(tokens);
+        self
     }
 
     fn part(&self, gw: u64, create: bool) -> std::io::Result<Option<Arc<Mutex<Part>>>> {
@@ -97,19 +159,47 @@ impl Store {
         Ok(Some(p))
     }
 
-    /// Decode, apply and acknowledge one encoded batch.
-    pub fn ingest_bytes(&self, bytes: &[u8]) -> anyhow::Result<Ack> {
+    /// Authenticate, decode and apply one encoded batch.
+    pub fn ingest_bytes(&self, bytes: &[u8]) -> Result<Ingested, IngestError> {
         let recv = wall_ns();
-        let batch = Batch::decode(bytes)?;
+        self.counters.bytes_in.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let batch = match Batch::decode(bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                self.counters.rejected_decode.fetch_add(1, Ordering::Relaxed);
+                return Err(IngestError::Decode(e.to_string()));
+            }
+        };
         let h = batch.header;
-        if h.sent_wall_ns != 0 {
-            self.latency.lock().unwrap().push(recv as i64 - h.sent_wall_ns as i64);
+        if let Some(tokens) = &self.tokens {
+            let fail = |why: String| {
+                self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(gateway = format!("{:016x}", h.gateway_id), "rejected batch: {why}");
+                Err(IngestError::Unauthorized(why))
+            };
+            let Some(key) = tokens.get(&h.gateway_id) else {
+                return fail(format!("unknown gateway {:016x}", h.gateway_id));
+            };
+            if let Err(e) = Batch::verify(bytes, key) {
+                return fail(e.to_string());
+            }
         }
         let part = self.part(h.gateway_id, true)?.unwrap();
         let mut part = part.lock().unwrap();
         part.last_ingest = Instant::now();
         let out = part.p.ingest(&batch)?;
-        Ok(Ack { ack: h.batch_id, duplicate: out == IngestOutcome::Duplicate })
+        if out == IngestOutcome::OutOfOrder {
+            self.counters.out_of_order.fetch_add(1, Ordering::Relaxed);
+            return Ok(Ingested::OutOfOrder(h.batch_id));
+        }
+        if h.sent_wall_ns != 0 && out != IngestOutcome::Duplicate {
+            self.latency.lock().unwrap().push(recv as i64 - h.sent_wall_ns as i64);
+        }
+        self.counters.batches_ok.fetch_add(1, Ordering::Relaxed);
+        // Acks are cumulative: everything up to the last applied batch is in,
+        // including batches that were held until this one arrived.
+        let ack = part.p.last_batch_id().unwrap_or(h.batch_id);
+        Ok(Ingested::Ack(Ack { ack, duplicate: out == IngestOutcome::Duplicate }))
     }
 
     /// Commit reorder buffers of gateways that have been quiet for `idle`.
@@ -145,7 +235,9 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/ingest", get(ws_ingest))
         .route("/api/ingest", post(http_ingest))
         .route("/api/metrics", get(metrics))
+        .route("/metrics", get(prometheus))
         .route("/api/rules", get(|State(s): State<AppState>| async move { Json(s.rules().clone()) }))
+        .route("/api/syscalls/{arch}", get(syscall_table))
         .route("/api/gateways", get(gateways))
         .route("/api/gateways/{gw}/state", get(state_at))
         .route("/api/gateways/{gw}/timeline", get(timeline))
@@ -200,7 +292,11 @@ async fn ingest_loop(mut socket: WebSocket, s: AppState) {
         let s2 = s.clone();
         let res = tokio::task::spawn_blocking(move || s2.ingest_bytes(&bytes)).await;
         let reply = match res {
-            Ok(Ok(ack)) => serde_json::to_string(&ack).unwrap(),
+            Ok(Ok(Ingested::Ack(ack))) => serde_json::to_string(&ack).unwrap(),
+            Ok(Ok(Ingested::OutOfOrder(id))) => {
+                serde_json::json!({ "error": format!("batch {id} out of order: resend from the last acknowledged batch") })
+                    .to_string()
+            }
             Ok(Err(e)) => {
                 tracing::warn!("rejected batch: {e}");
                 serde_json::json!({ "error": e.to_string() }).to_string()
@@ -214,10 +310,13 @@ async fn ingest_loop(mut socket: WebSocket, s: AppState) {
 }
 
 async fn http_ingest(State(s): State<AppState>, body: axum::body::Bytes) -> Result<Json<Ack>, ApiError> {
-    let ack = tokio::task::spawn_blocking(move || s.ingest_bytes(&body))
-        .await?
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(ack))
+    match tokio::task::spawn_blocking(move || s.ingest_bytes(&body)).await? {
+        Ok(Ingested::Ack(ack)) => Ok(Json(ack)),
+        Ok(Ingested::OutOfOrder(id)) => Err(ApiError(StatusCode::CONFLICT, format!("batch {id} out of order"))),
+        Err(e @ IngestError::Unauthorized(_)) => Err(ApiError(StatusCode::UNAUTHORIZED, e.to_string())),
+        Err(e @ IngestError::Decode(_)) => Err(ApiError(StatusCode::BAD_REQUEST, e.to_string())),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[derive(Serialize)]
@@ -227,6 +326,103 @@ struct Metrics {
 
 async fn metrics(State(s): State<AppState>) -> Json<Metrics> {
     Json(Metrics { sync_latency: s.latency.lock().unwrap().summary() })
+}
+
+/// Prometheus text exposition: store-wide ingest counters and, per gateway,
+/// log size, losses reported by the agent, alert totals and freshness.
+async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
+    use std::fmt::Write;
+    let body = tokio::task::spawn_blocking(move || {
+        let mut o = String::new();
+        let c = &s.counters;
+        let mut metric = |name: &str, kind: &str, help: &str, rows: &[(String, f64)]| {
+            let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            for (labels, v) in rows {
+                let _ = writeln!(o, "{name}{labels} {v}");
+            }
+        };
+        let one = |v: u64| vec![(String::new(), v as f64)];
+        metric("edge_store_batches_total", "counter", "Batches applied or acknowledged as retransmissions.", &one(c.batches_ok.load(Ordering::Relaxed)));
+        metric(
+            "edge_store_rejected_batches_total",
+            "counter",
+            "Batches refused, by reason.",
+            &[
+                ("{reason=\"auth\"}".into(), c.rejected_auth.load(Ordering::Relaxed) as f64),
+                ("{reason=\"decode\"}".into(), c.rejected_decode.load(Ordering::Relaxed) as f64),
+            ],
+        );
+        metric("edge_store_out_of_order_batches_total", "counter", "Batches deferred until their predecessor arrived.", &one(c.out_of_order.load(Ordering::Relaxed)));
+        metric("edge_store_ingest_bytes_total", "counter", "Bytes received from agents.", &one(c.bytes_in.load(Ordering::Relaxed)));
+        let l = s.latency.lock().unwrap().summary();
+        metric(
+            "edge_store_sync_latency_seconds",
+            "gauge",
+            "Agent send to store apply latency over the last 8192 batches.",
+            &[
+                ("{quantile=\"0.5\"}".into(), l.p50_ms / 1e3),
+                ("{quantile=\"0.99\"}".into(), l.p99_ms / 1e3),
+                ("{quantile=\"1\"}".into(), l.max_ms / 1e3),
+            ],
+        );
+
+        let parts: Vec<_> = s.parts.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
+        let mut rows: BTreeMap<&str, Vec<(String, f64)>> = BTreeMap::new();
+        for (id, p) in parts {
+            let p = p.lock().unwrap();
+            let (m, head) = (&p.p.meta, p.p.head());
+            let lbl = format!("{{gateway=\"{id:016x}\"}}");
+            let last_wall = head.last_key.map_or(0.0, |k| (k.timestamp_ns as i128 + m.mono_to_wall_ns as i128) as f64 / 1e9);
+            for (name, v) in [
+                ("edge_gateway_events_total", p.p.log.len() as f64),
+                ("edge_gateway_reorder_pending", p.p.pending() as f64),
+                ("edge_gateway_batches_total", m.batches as f64),
+                ("edge_gateway_duplicate_batches_total", m.duplicate_batches as f64),
+                ("edge_gateway_out_of_order_batches_total", m.out_of_order_batches as f64),
+                ("edge_gateway_late_events_total", m.late_events as f64),
+                ("edge_gateway_kernel_lost_events", m.kernel_lost as f64),
+                ("edge_gateway_shed_events", m.shed as f64),
+                ("edge_gateway_epoch", m.epoch as f64),
+                ("edge_gateway_snapshots", p.p.snaps.indices().len() as f64),
+                ("edge_gateway_can_frames_total", head.counts.can_frames as f64),
+                ("edge_gateway_skb_drops_total", head.counts.skb_drops as f64),
+                ("edge_gateway_syscall_alerts_total", head.counts.syscall_alerts as f64),
+                ("edge_gateway_alerts_total", head.derived.alerts_total as f64),
+                ("edge_gateway_last_event_timestamp_seconds", last_wall),
+            ] {
+                rows.entry(name).or_default().push((lbl.clone(), v));
+            }
+        }
+        for (name, r) in &rows {
+            let kind = if name.ends_with("_total") { "counter" } else { "gauge" };
+            metric(name, kind, &gateway_help(name), r);
+        }
+        o
+    })
+    .await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response())
+}
+
+fn gateway_help(name: &str) -> String {
+    match name {
+        "edge_gateway_events_total" => "Events committed to the gateway's log.",
+        "edge_gateway_reorder_pending" => "Events waiting in the reorder window.",
+        "edge_gateway_batches_total" => "Batches applied.",
+        "edge_gateway_duplicate_batches_total" => "Retransmitted batches ignored.",
+        "edge_gateway_out_of_order_batches_total" => "Batches deferred until their predecessor arrived.",
+        "edge_gateway_late_events_total" => "Events that arrived after the reorder window passed them.",
+        "edge_gateway_kernel_lost_events" => "Ring-buffer reserve failures reported by the agent (this epoch).",
+        "edge_gateway_shed_events" => "Events shed or dropped from the WAL at the edge (this epoch).",
+        "edge_gateway_epoch" => "Probe load epoch.",
+        "edge_gateway_snapshots" => "Twin snapshots on disk.",
+        "edge_gateway_can_frames_total" => "CAN frames in the log.",
+        "edge_gateway_skb_drops_total" => "Kernel packet drops in the log.",
+        "edge_gateway_syscall_alerts_total" => "Syscall policy alerts in the log.",
+        "edge_gateway_alerts_total" => "Twin alerts raised under the production rules.",
+        "edge_gateway_last_event_timestamp_seconds" => "Wall-clock time of the newest committed event.",
+        _ => "",
+    }
+    .to_string()
 }
 
 #[derive(Serialize)]
@@ -325,6 +521,8 @@ struct Timeline {
     points: Vec<TimelinePoint>,
     /// Recent alerts at the head (index lets the UI jump straight to them).
     alerts: Vec<edge_twin::Alert>,
+    /// Gateway CPU architecture, for naming syscall numbers (`/api/syscalls/{arch}`).
+    arch: &'static str,
 }
 
 async fn timeline(State(s): State<AppState>, Path(gw): Path<String>) -> Result<Json<Timeline>, ApiError> {
@@ -353,6 +551,7 @@ async fn timeline(State(s): State<AppState>, Path(gw): Path<String>) -> Result<J
             last: p.log.last_key(),
             points,
             alerts: head.derived.alerts.iter().cloned().collect(),
+            arch: edge_twin::arch_name(head.arch),
         })
     })
     .await?;
@@ -385,10 +584,13 @@ pub struct EventView {
     /// Destination of a denied `connect()`.
     #[serde(skip_serializing_if = "Option::is_none")]
     dest: Option<String>,
+    /// Syscall name of a syscall alert, when the gateway's architecture is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    syscall: Option<&'static str>,
 }
 
 impl EventView {
-    fn new(index: u64, e: &StoredEvent) -> Self {
+    fn new(index: u64, e: &StoredEvent, arch: u8) -> Self {
         let data = e.ev.data().iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
         Self {
             index,
@@ -405,6 +607,9 @@ impl EventView {
                 && e.ev.flags & edge_common::alert_flags::CONNECT_DENIED != 0)
                 .then(|| edge_twin::engine::sockaddr_to_string(&e.ev))
                 .flatten(),
+            syscall: (e.ev.kind == edge_common::kind::SYSCALL_ALERT)
+                .then(|| edge_twin::syscall_name(arch, e.ev.code))
+                .flatten(),
         }
     }
 }
@@ -418,8 +623,9 @@ async fn events(
     let v = with_part(s, gw, move |part, _| {
         let mut out = Vec::new();
         let mut i = q.from;
+        let arch = part.p.head().arch;
         part.p.log.visit(q.from..q.from + q.limit.min(1000), &mut |e| {
-            out.push(EventView::new(i, e));
+            out.push(EventView::new(i, e, arch));
             i += 1;
         })?;
         Ok(out)
@@ -450,4 +656,14 @@ async fn run_counterfactual(
     })
     .await?;
     Ok(Json(rep))
+}
+
+/// Syscall number -> name for one architecture ("x86_64" or "aarch64").
+async fn syscall_table(Path(arch): Path<String>) -> Result<Json<BTreeMap<u32, &'static str>>, ApiError> {
+    let code = match arch.as_str() {
+        "x86_64" => edge_common::arch::X86_64,
+        "aarch64" => edge_common::arch::AARCH64,
+        _ => return Err(ApiError(StatusCode::NOT_FOUND, format!("no syscall table for '{arch}'"))),
+    };
+    Ok(Json((0..1024).filter_map(|nr| edge_twin::syscall_name(code, nr).map(|n| (nr, n))).collect()))
 }

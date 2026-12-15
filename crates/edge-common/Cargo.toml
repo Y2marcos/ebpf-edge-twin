@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 # Host-side helpers (wire codec, ordering keys). Off for the no_std eBPF build.
-std = ["dep:serde", "dep:crc32fast"]
+std = ["dep:serde", "dep:crc32fast", "dep:hmac", "dep:sha2"]
 # `aya::Pod` impls so the agent can write the shared map value types.
 aya = ["std", "dep:aya"]
 
@@ -16,6 +16,8 @@ aya = ["std", "dep:aya"]
 serde = { workspace = true, optional = true }
 aya = { version = "0.16", optional = true, default-features = false }
 crc32fast = { workspace = true, optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [lib]
 path = "src/lib.rs"

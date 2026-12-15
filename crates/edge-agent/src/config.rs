@@ -14,8 +14,10 @@ use std::str::FromStr;
 pub struct Config {
     /// Hex gateway id. Empty = derived from /etc/machine-id.
     pub gateway_id: String,
-    /// WebSocket ingest endpoint of the event store.
+    /// Event store ingest endpoint: `ws://` or `wss://host:port/ingest`
+    /// (WebSocket over TCP, optionally TLS), or `mqttsn://host:port` (UDP).
     pub store_url: String,
+    pub uplink: UplinkSettings,
     pub probes: ProbeConfig,
     pub batch: BatchConfig,
     pub shedding: ShedConfig,
@@ -31,6 +33,7 @@ impl Default for Config {
         Self {
             gateway_id: String::new(),
             store_url: "ws://127.0.0.1:7070/ingest".into(),
+            uplink: UplinkSettings::default(),
             probes: ProbeConfig::default(),
             batch: BatchConfig::default(),
             shedding: ShedConfig::default(),
@@ -74,16 +77,77 @@ impl Default for ProbeConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct UplinkSettings {
+    /// This gateway's secret; batches are signed with it (HMAC-SHA256) and the
+    /// store accepts only gateways listed in its tokens file.
+    pub token: Option<String>,
+    /// Read the token from this file instead (first line).
+    pub token_file: Option<PathBuf>,
+    /// PEM file with the CA (or self-signed certificate) of a `wss://` store.
+    /// Without it the public Web PKI roots are used.
+    pub ca_file: Option<PathBuf>,
+    /// WebSocket: batches in flight before an acknowledgement is required.
+    pub window: usize,
+    /// MQTT-SN: largest datagram to send; batches are sized to fit it.
+    pub mqttsn_max_datagram: usize,
+    /// MQTT-SN: batches in flight (go-back-N window).
+    pub mqttsn_window: usize,
+    /// MQTT-SN: resend unacknowledged batches after this long.
+    pub mqttsn_retry_ms: u64,
+    /// MQTT-SN keep-alive (PINGREQ) period.
+    pub mqttsn_keepalive_s: u16,
+}
+
+impl Default for UplinkSettings {
+    fn default() -> Self {
+        Self {
+            token: None,
+            token_file: None,
+            ca_file: None,
+            window: 16,
+            mqttsn_max_datagram: 1400,
+            mqttsn_window: 64,
+            mqttsn_retry_ms: 500,
+            mqttsn_keepalive_s: 30,
+        }
+    }
+}
+
+impl UplinkSettings {
+    pub fn token(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let t = match (&self.token, &self.token_file) {
+            (Some(t), _) => t.clone(),
+            (None, Some(f)) => std::fs::read_to_string(f)
+                .with_context(|| format!("reading {}", f.display()))?
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            (None, None) => return Ok(None),
+        };
+        if t.len() < 16 {
+            bail!("uplink token must be at least 16 characters");
+        }
+        Ok(Some(t.into_bytes()))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct BatchConfig {
     pub max_events: usize,
     /// Upper bound on how long an event waits at the edge before it is
     /// written to the WAL and offered to the uplink.
     pub max_latency_ms: u64,
+    /// Append the agent-stats marker to every batch (0) or at most this often,
+    /// plus whenever a loss counter moves. Small MQTT-SN batches use 250.
+    pub marker_every_ms: Option<u64>,
 }
 
 impl Default for BatchConfig {
     fn default() -> Self {
-        Self { max_events: 512, max_latency_ms: 20 }
+        Self { max_events: 512, max_latency_ms: 20, marker_every_ms: None }
     }
 }
 

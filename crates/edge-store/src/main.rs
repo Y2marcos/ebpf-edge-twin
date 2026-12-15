@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::Parser;
-use edge_store::{router, PartitionConfig, Store};
+use edge_store::{parse_tokens, router, PartitionConfig, Store};
 use edge_twin::replay::SnapshotPolicy;
 use edge_twin::{Dbc, Rules, Twin};
 use std::path::PathBuf;
@@ -32,6 +32,19 @@ struct Args {
     /// Skip fsync (faster, but an acknowledged batch can be lost on power loss).
     #[arg(long)]
     no_fsync: bool,
+    /// Gateway tokens: one `<gateway id hex> <token>` per line. When given,
+    /// only batches signed by a listed gateway with its own token are accepted.
+    #[arg(long)]
+    tokens: Option<PathBuf>,
+    /// PEM certificate chain: serve HTTPS and WSS instead of plain HTTP.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key for --tls-cert.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// Also accept agents over MQTT-SN (UDP) on this address, e.g. 0.0.0.0:1884.
+    #[arg(long)]
+    mqttsn_listen: Option<String>,
 }
 
 #[tokio::main]
@@ -57,7 +70,16 @@ async fn main() -> anyhow::Result<()> {
         reorder_window_ns: args.reorder_window_ms * 1_000_000,
         durable: !args.no_fsync,
     };
-    let store = Arc::new(Store::open(args.data.clone(), cfg)?);
+    let mut store = Store::open(args.data.clone(), cfg)?;
+    match &args.tokens {
+        Some(p) => {
+            let t = parse_tokens(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)?;
+            tracing::info!(gateways = t.len(), "ingest requires signed batches");
+            store = store.with_tokens(t);
+        }
+        None => tracing::warn!("no --tokens file: any client can write to the store"),
+    }
+    let store = Arc::new(store);
 
     let flusher = store.clone();
     tokio::spawn(async move {
@@ -69,8 +91,27 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    if let Some(addr) = &args.mqttsn_listen {
+        let sock = tokio::net::UdpSocket::bind(addr).await.with_context(|| format!("binding udp {addr}"))?;
+        let s = store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = edge_store::mqttsn::serve(sock, s).await {
+                tracing::error!("MQTT-SN endpoint stopped: {e}");
+            }
+        });
+    }
+
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    tracing::info!("edge-store listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, router(store)).await?;
+    match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => {
+            let tls = edge_store::tls::TlsListener::new(listener, edge_store::tls::server_config(cert, key)?)?;
+            tracing::info!("edge-store listening on https://{}", axum::serve::Listener::local_addr(&tls)?);
+            axum::serve(tls, router(store)).await?;
+        }
+        _ => {
+            tracing::info!("edge-store listening on http://{}", listener.local_addr()?);
+            axum::serve(listener, router(store)).await?;
+        }
+    }
     Ok(())
 }

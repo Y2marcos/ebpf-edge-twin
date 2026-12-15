@@ -186,6 +186,10 @@ impl Twin {
             if sv.unit != sig.unit {
                 sv.unit = sig.unit.clone();
             }
+            let label = sig.label(ev.data());
+            if sv.label.as_deref() != label {
+                sv.label = label.map(str::to_string);
+            }
         }
     }
 
@@ -273,6 +277,7 @@ impl Twin {
         if (ev.payload_len as usize) < agent_stats::LEN {
             return;
         }
+        s.arch = ev.payload[agent_stats::ARCH];
         s.edge = EdgeCounters {
             kernel_lost: ev.payload_u64(agent_stats::KERNEL_LOST),
             shed: ev.payload_u64(agent_stats::SHED),

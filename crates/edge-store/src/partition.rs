@@ -24,6 +24,10 @@ pub struct PartitionMeta {
     pub shed: u64,
     pub batches: u64,
     pub duplicate_batches: u64,
+    /// Batches refused because the batch sent before them has not arrived yet
+    /// (UDP transports); the agent sends them again.
+    #[serde(default)]
+    pub out_of_order_batches: u64,
     /// Events that arrived after the reorder window had already passed them.
     pub late_events: u64,
 }
@@ -32,6 +36,8 @@ pub struct PartitionMeta {
 pub enum IngestOutcome {
     Applied { events: usize, late: usize },
     Duplicate,
+    /// `prev_batch_id` has not been applied yet: not stored, not acknowledged.
+    OutOfOrder,
 }
 
 pub struct PartitionConfig {
@@ -56,7 +62,14 @@ pub struct Partition {
     durable: bool,
     /// Cached cursor state of the last UI seek (makes scrubbing incremental).
     pub cursor: Option<TwinState>,
+    /// Batches that overtook their predecessor (UDP), keyed by the id of the
+    /// batch they follow. Not acknowledged, so not journaled: if the store
+    /// restarts, the agent sends them again.
+    held: BTreeMap<u64, Batch>,
 }
+
+/// Out-of-order batches kept per gateway while their predecessor is missing.
+const MAX_HELD: usize = 256;
 
 const JOURNAL_COMPACT_BYTES: u64 = 4 << 20;
 
@@ -107,6 +120,7 @@ impl Partition {
             window_ns: cfg.reorder_window_ns,
             durable: cfg.durable,
             cursor: None,
+            held: BTreeMap::new(),
         })
     }
 
@@ -119,12 +133,39 @@ impl Partition {
         self.reorder.len()
     }
 
+    /// Highest batch id applied (everything up to it is in the log).
+    pub fn last_batch_id(&self) -> Option<u64> {
+        self.meta.last_batch_id
+    }
+
     pub fn ingest(&mut self, batch: &Batch) -> io::Result<IngestOutcome> {
         let h = &batch.header;
         if self.meta.last_batch_id.is_some_and(|l| h.batch_id <= l) {
             self.meta.duplicate_batches += 1;
             return Ok(IngestOutcome::Duplicate);
         }
+        // The agent names the batch it sent before this one. Apply only once
+        // that one is here, so batches apply in send order on any transport.
+        if self.meta.last_batch_id.is_some_and(|l| h.prev_batch_id > l) {
+            self.meta.out_of_order_batches += 1;
+            if self.held.len() < MAX_HELD || self.held.contains_key(&h.prev_batch_id) {
+                self.held.insert(h.prev_batch_id, batch.clone());
+            }
+            return Ok(IngestOutcome::OutOfOrder);
+        }
+        let out = self.apply(batch)?;
+        // Batches that were waiting for this one can follow now.
+        while let Some(next) = self.meta.last_batch_id.and_then(|l| self.held.remove(&l)) {
+            self.apply(&next)?;
+        }
+        if let Some(l) = self.meta.last_batch_id {
+            self.held.retain(|&prev, b| prev > l && b.header.batch_id > l);
+        }
+        Ok(out)
+    }
+
+    fn apply(&mut self, batch: &Batch) -> io::Result<IngestOutcome> {
+        let h = &batch.header;
         let committed = self.log.last_key();
         let mut accepted = Vec::with_capacity(batch.events.len());
         let mut late = Vec::new();
@@ -294,6 +335,33 @@ mod tests {
         let mut r = Replayer::new(cfg.twin.clone(), &p.log, &p.snaps);
         r.seek_index(12_345).unwrap();
         assert_eq!(r.state().digest(), edge_twin::replay_from_genesis(&cfg.twin, &p.log, 12_345).unwrap().digest());
+    }
+
+    #[test]
+    fn batches_apply_in_send_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg();
+        let mut bs = batches(400, 100);
+        // Sent as 1, 2, 3, 5 (4 was recycled by the WAL before it was sent).
+        bs[3].header.batch_id = 5;
+        bs[1].header.prev_batch_id = 1;
+        bs[2].header.prev_batch_id = 2;
+        bs[3].header.prev_batch_id = 3;
+        let mut p = Partition::open(dir.path(), 7, &cfg).unwrap();
+        assert!(matches!(p.ingest(&bs[0]).unwrap(), IngestOutcome::Applied { .. }));
+        // 3 and 5 overtake 2 on the network: held, not acknowledged.
+        assert_eq!(p.ingest(&bs[2]).unwrap(), IngestOutcome::OutOfOrder);
+        assert_eq!(p.ingest(&bs[3]).unwrap(), IngestOutcome::OutOfOrder);
+        assert_eq!(p.last_batch_id(), Some(1));
+        // 2 arrives: 3 and 5 follow it from the hold.
+        assert!(matches!(p.ingest(&bs[1]).unwrap(), IngestOutcome::Applied { .. }));
+        assert_eq!(p.last_batch_id(), Some(5));
+        // Their retransmissions are duplicates.
+        assert_eq!(p.ingest(&bs[2]).unwrap(), IngestOutcome::Duplicate);
+        assert_eq!(p.ingest(&bs[3]).unwrap(), IngestOutcome::Duplicate);
+        assert_eq!(p.meta.out_of_order_batches, 2);
+        p.flush(true).unwrap();
+        assert_eq!(p.log.len(), 400);
     }
 
     #[test]

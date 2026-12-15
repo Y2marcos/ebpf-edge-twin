@@ -3,6 +3,7 @@
 pub mod btf;
 pub mod clock;
 pub mod config;
+pub mod mqttsn;
 pub mod pipeline;
 #[cfg(feature = "ebpf")]
 pub mod probes;

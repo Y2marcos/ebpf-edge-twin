@@ -84,6 +84,25 @@ async fn main() -> anyhow::Result<()> {
         cfg.probes.can_interfaces = c.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
     }
     let gateway_id = cfg.gateway_id()?;
+    let token = cfg.uplink.token()?;
+    if token.is_none() {
+        tracing::warn!("no uplink token configured: batches are not signed");
+    }
+    if cfg.store_url.starts_with("mqttsn://") {
+        // One batch per datagram: size batches to fit, and send the stats
+        // marker on change or every 250 ms instead of in every small batch.
+        let room = cfg.uplink.mqttsn_max_datagram.min(edge_common::mqttsn::MAX_PACKET)
+            - edge_common::mqttsn::PUBLISH_OVERHEAD
+            - edge_common::wire::BATCH_HEADER_LEN
+            - 4
+            - edge_common::wire::MAC_LEN;
+        let fit = (room / edge_common::EVENT_SIZE).saturating_sub(1).max(1);
+        if cfg.batch.max_events > fit {
+            tracing::info!(max_events = fit, datagram = cfg.uplink.mqttsn_max_datagram, "batch size fitted to MQTT-SN datagrams");
+            cfg.batch.max_events = fit;
+        }
+        cfg.batch.marker_every_ms.get_or_insert(250);
+    }
 
     let wal = Wal::open(cfg.wal.clone()).with_context(|| format!("opening WAL in {}", cfg.wal.dir.display()))?;
     let epoch = wal.next_epoch()?;
@@ -96,7 +115,15 @@ async fn main() -> anyhow::Result<()> {
     let wal = Arc::new(Mutex::new(wal));
     let notify = Arc::new(Notify::new());
     let ustats = Arc::new(UplinkStats::default());
-    tokio::spawn(uplink::run(cfg.store_url.clone(), wal.clone(), notify.clone(), ustats.clone()));
+    tokio::spawn(uplink::run(uplink::Uplink {
+        url: cfg.store_url.clone(),
+        gateway_id,
+        settings: cfg.uplink.clone(),
+        token,
+        wal: wal.clone(),
+        notify: notify.clone(),
+        stats: ustats.clone(),
+    }));
 
     let mut pipeline = Pipeline::new(
         gateway_id,

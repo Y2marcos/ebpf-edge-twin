@@ -38,7 +38,28 @@ pub mod agent_stats {
     pub const SHED: usize = 8;
     /// Events lost because the WAL ring overwrote unsent segments.
     pub const WAL_DROPPED: usize = 16;
-    pub const LEN: usize = 24;
+    /// The gateway's CPU architecture ([`crate::arch`]), one byte, so the twin
+    /// can name syscall numbers.
+    pub const ARCH: usize = 24;
+    pub const LEN: usize = 32;
+}
+
+/// CPU architecture codes. Syscall numbers differ between architectures.
+pub mod arch {
+    pub const UNKNOWN: u8 = 0;
+    pub const X86_64: u8 = 1;
+    pub const AARCH64: u8 = 2;
+
+    /// Architecture this code was compiled for.
+    pub const fn current() -> u8 {
+        if cfg!(target_arch = "x86_64") {
+            X86_64
+        } else if cfg!(target_arch = "aarch64") {
+            AARCH64
+        } else {
+            UNKNOWN
+        }
+    }
 }
 
 /// `TelemetryEvent::flags` bits for [`kind::CAN_FRAME`].
@@ -163,6 +184,7 @@ impl TelemetryEvent {
         e.payload[agent_stats::KERNEL_LOST..agent_stats::KERNEL_LOST + 8].copy_from_slice(&kernel_lost.to_le_bytes());
         e.payload[agent_stats::SHED..agent_stats::SHED + 8].copy_from_slice(&shed.to_le_bytes());
         e.payload[agent_stats::WAL_DROPPED..agent_stats::WAL_DROPPED + 8].copy_from_slice(&wal_dropped.to_le_bytes());
+        e.payload[agent_stats::ARCH] = arch::current();
         e
     }
 
@@ -297,6 +319,8 @@ mod pod {
 
 #[cfg(feature = "std")]
 pub mod wire;
+#[cfg(feature = "std")]
+pub mod mqttsn;
 
 #[cfg(feature = "std")]
 pub mod synth;

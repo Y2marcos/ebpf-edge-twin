@@ -1,0 +1,169 @@
+//! MQTT-SN uplink over UDP, for links where TCP behaves badly (lossy LTE,
+//! NB-IoT). Each WAL batch goes out as one QoS 1 PUBLISH. Batches are sent
+//! go-back-N: up to `mqttsn_window` in flight, and when the oldest is not
+//! acknowledged within `mqttsn_retry_ms` everything from the last acknowledged
+//! batch is sent again. The store applies a batch only after the one it names
+//! as its predecessor, so loss and reordering on the network never reorder or
+//! duplicate the log.
+
+use crate::uplink::Uplink;
+use anyhow::{bail, Context};
+use edge_common::mqttsn::{msg_id_for, rc, Packet};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+
+pub async fn run(addr: String, u: Uplink) {
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        match session(&addr, &u).await {
+            Ok(()) => {}
+            Err(e) => tracing::warn!("MQTT-SN uplink: {e:#}"),
+        }
+        if u.stats.connected.swap(false, Ordering::Relaxed) {
+            u.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+            backoff = Duration::from_millis(250);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// Send `pkt` and wait for a reply that `want` accepts, retrying a few times.
+async fn request<T>(
+    sock: &UdpSocket,
+    pkt: &Packet<'_>,
+    retry: Duration,
+    mut want: impl FnMut(&Packet<'_>) -> Option<T>,
+) -> anyhow::Result<T> {
+    let bytes = pkt.encode()?;
+    let mut buf = vec![0u8; 2048];
+    for _ in 0..5 {
+        sock.send(&bytes).await?;
+        let deadline = Instant::now() + retry;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(r) = tokio::time::timeout(left, sock.recv(&mut buf)).await else { break };
+            if let Ok(p) = Packet::decode(&buf[..r?]) {
+                if let Some(t) = want(&p) {
+                    return Ok(t);
+                }
+            }
+        }
+    }
+    bail!("no answer from the MQTT-SN endpoint")
+}
+
+struct InFlight {
+    batch_id: u64,
+    /// Predecessor it was sent after (kept for retransmission).
+    prev: u64,
+    msg_id: u16,
+    sent: Instant,
+}
+
+async fn session(addr: &str, u: &Uplink) -> anyhow::Result<()> {
+    let target = tokio::net::lookup_host(addr).await?.next().with_context(|| format!("cannot resolve {addr}"))?;
+    let sock = UdpSocket::bind(if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    sock.connect(target).await?;
+    let retry = Duration::from_millis(u.settings.mqttsn_retry_ms.max(50));
+    let client_id = format!("{:016x}", u.gateway_id);
+
+    let connack = Packet::Connect { clean: true, duration_s: u.settings.mqttsn_keepalive_s, client_id: &client_id };
+    let code = request(&sock, &connack, retry, |p| match p {
+        Packet::Connack { rc } => Some(*rc),
+        _ => None,
+    })
+    .await?;
+    if code != rc::ACCEPTED {
+        bail!("CONNECT refused (return code {code})");
+    }
+    let topic = format!("edge/{client_id}/batches");
+    let (topic_id, code) = request(&sock, &Packet::Register { topic_id: 0, msg_id: 1, topic: &topic }, retry, |p| match p {
+        Packet::Regack { topic_id, msg_id: 1, rc } => Some((*topic_id, *rc)),
+        _ => None,
+    })
+    .await?;
+    if code != rc::ACCEPTED {
+        bail!("REGISTER refused (return code {code})");
+    }
+    tracing::info!(%target, topic, "MQTT-SN uplink connected");
+    u.stats.connected.store(true, Ordering::Relaxed);
+
+    let window = u.settings.mqttsn_window.max(1);
+    let keepalive = Duration::from_secs(u.settings.mqttsn_keepalive_s.max(1) as u64) / 2;
+    let mut prev = u.wal.lock().unwrap().acked();
+    let mut next = prev + 1;
+    let mut in_flight: VecDeque<InFlight> = VecDeque::new();
+    let mut last_send = Instant::now();
+    let mut last_progress = Instant::now();
+    let mut buf = vec![0u8; 2048];
+    loop {
+        while in_flight.len() < window {
+            let Some((batch_id, data)) = u.prepare(next, prev)? else { break };
+            let msg_id = msg_id_for(batch_id);
+            if in_flight.is_empty() {
+                last_progress = Instant::now();
+            }
+            sock.send(&Packet::Publish { qos: 1, topic_id, msg_id, data: &data }.encode()?).await?;
+            u.stats.sent.fetch_add(1, Ordering::Relaxed);
+            in_flight.push_back(InFlight { batch_id, prev, msg_id, sent: Instant::now() });
+            last_send = Instant::now();
+            prev = batch_id;
+            next = batch_id + 1;
+        }
+        let wait = in_flight.front().map_or(keepalive, |f| retry.saturating_sub(f.sent.elapsed()));
+        tokio::select! {
+            r = sock.recv(&mut buf) => {
+                let n = r?;
+                match Packet::decode(&buf[..n]) {
+                    Ok(Packet::Puback { msg_id, rc: code, .. }) => {
+                        if code == rc::NOT_SUPPORTED || code == rc::INVALID_TOPIC {
+                            bail!("store refused a batch (return code {code}): check the token and the store log");
+                        }
+                        if code == rc::ACCEPTED {
+                            // Acks are cumulative: the store applies batches in order.
+                            if let Some(pos) = in_flight.iter().position(|f| f.msg_id == msg_id) {
+                                let id = in_flight[pos].batch_id;
+                                in_flight.drain(..=pos);
+                                u.ack(id)?;
+                                last_progress = Instant::now();
+                            }
+                        }
+                        // CONGESTION: a predecessor is missing; the timeout resends.
+                    }
+                    Ok(Packet::Disconnect) => bail!("store sent DISCONNECT"),
+                    Ok(_) | Err(_) => {}
+                }
+            }
+            _ = u.notify.notified() => {}
+            _ = tokio::time::sleep(wait) => {
+                if in_flight.front().is_some_and(|f| f.sent.elapsed() >= retry) {
+                    if last_progress.elapsed() > retry * 20 {
+                        bail!("no acknowledgement for {:?}, reconnecting", last_progress.elapsed());
+                    }
+                    // Resend the oldest unacknowledged batch. The store holds
+                    // the ones that overtook it, and its next ack covers them.
+                    let f = in_flight.front_mut().unwrap();
+                    match u.prepare(f.batch_id, f.prev)? {
+                        Some((id, data)) if id == f.batch_id => {
+                            sock.send(&Packet::Publish { qos: 1, topic_id, msg_id: f.msg_id, data: &data }.encode()?).await?;
+                            f.sent = Instant::now();
+                            u.stats.resent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {
+                            // Recycled by the WAL meanwhile: start over from the last ack.
+                            u.stats.resent.fetch_add(in_flight.len() as u64, Ordering::Relaxed);
+                            in_flight.clear();
+                            prev = u.wal.lock().unwrap().acked();
+                            next = prev + 1;
+                        }
+                    }
+                } else if in_flight.is_empty() && last_send.elapsed() >= keepalive {
+                    sock.send(&Packet::Pingreq.encode()?).await?;
+                    last_send = Instant::now();
+                }
+            }
+        }
+    }
+}

@@ -41,13 +41,15 @@ pub struct Pipeline {
     markers: u64,
     kernel: KernelStats,
     reported: (u64, u64, u64),
+    last_marker: Option<Instant>,
     pub events_in: u64,
     pub batches_out: u64,
 }
 
 impl Pipeline {
     pub fn new(gateway_id: u64, epoch: u32, mut cfg: BatchConfig, shedder: Shedder, wal: Arc<Mutex<Wal>>, notify: Arc<Notify>) -> Self {
-        // One batch (+ the stats marker) must fit in one WAL segment.
+        // One batch (+ the stats marker) must fit in one WAL segment (and,
+        // for MQTT-SN, in one datagram: the caller lowers max_events).
         let fit = (wal.lock().unwrap().max_payload() - edge_common::wire::BATCH_HEADER_LEN - 4) / EVENT_SIZE - 1;
         if cfg.max_events > fit {
             tracing::warn!(requested = cfg.max_events, max = fit, "batch.max_events clamped to WAL segment size");
@@ -66,6 +68,7 @@ impl Pipeline {
             markers: 0,
             kernel: KernelStats::default(),
             reported: (0, 0, 0),
+            last_marker: None,
             events_in: 0,
             batches_out: 0,
         }
@@ -116,9 +119,16 @@ impl Pipeline {
             return Ok(());
         }
         let (lost, shed, dropped) = counters;
-        let ts = if self.max_ts == 0 { clock::monotonic_ns() } else { self.max_ts };
-        self.batch.push(TelemetryEvent::agent_stats(ts, self.markers, lost, shed, dropped));
-        self.markers += 1;
+        let marker_due = match self.cfg.marker_every_ms.unwrap_or(0) {
+            0 => true,
+            ms => counters != self.reported || self.last_marker.is_none_or(|t| t.elapsed() >= Duration::from_millis(ms)),
+        };
+        if marker_due {
+            let ts = if self.max_ts == 0 { clock::monotonic_ns() } else { self.max_ts };
+            self.batch.push(TelemetryEvent::agent_stats(ts, self.markers, lost, shed, dropped));
+            self.markers += 1;
+            self.last_marker = Some(Instant::now());
+        }
         let events = std::mem::take(&mut self.batch);
         let header = BatchHeader {
             gateway_id: self.gateway_id,
@@ -128,6 +138,7 @@ impl Pipeline {
             sent_wall_ns: 0,
             kernel_lost: lost,
             shed: shed + dropped,
+            prev_batch_id: 0, // stamped by the uplink at send time
         };
         let n = events.len() as u32;
         let mut batch = Batch { header, events };

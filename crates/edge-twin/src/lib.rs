@@ -12,6 +12,7 @@ pub mod dbc;
 pub mod engine;
 pub mod replay;
 pub mod state;
+pub mod syscalls;
 
 pub use dbc::Dbc;
 pub use engine::{Limit, Rules, Twin};
@@ -20,6 +21,7 @@ pub use replay::{
     SeekStats, SnapshotBuilder, SnapshotPolicy, SnapshotSink, SnapshotStore,
 };
 pub use state::{Alert, AlertKind, TwinState};
+pub use syscalls::{arch_name, syscall_name};
 
 /// The sample DBC shipped in `deploy/twin/gateway.dbc` (matches the synthetic
 /// traffic generator in `edge_common::synth`).

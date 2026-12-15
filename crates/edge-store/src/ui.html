@@ -39,6 +39,7 @@
   .scroll { max-height: 280px; overflow: auto; }
   .bad { color: var(--drop); }
   .warn { color: var(--alert); }
+  .dim { color: var(--muted); }
   .okc { color: var(--ok); }
   tr.click { cursor: pointer; }
   tr.click:hover td { background: #1e2330; }
@@ -93,12 +94,14 @@
 const $ = (id) => document.getElementById(id);
 const KIND = {1: "CAN", 2: "drop", 3: "syscall", 4: "agent stats"};
 let gw = null, len = 0, timeline = null, cursor = 0, live = true, busy = false, pendingSeek = null, monoToWall = 0;
+let SYS = {}, sysArch = null; // syscall number -> name for the gateway's architecture
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const fmtN = (n) => Number(n).toLocaleString();
 const hex = (n, w = 3) => "0x" + (n >>> 0).toString(16).toUpperCase().padStart(w, "0");
 const canKey = (k) => (k & 0x80000000) ? hex(k & 0x1FFFFFFF, 8) + " ext" : hex(k);
 const secs = (ns) => (ns / 1e9).toFixed(3) + " s";
+const sysName = (nr) => SYS[nr] ? `${SYS[nr]} (${nr})` : `${nr}`;
 function table(head, rows, opts = {}) {
   if (!rows.length) return `<div class="empty">${opts.empty || "Nothing recorded yet."}</div>`;
   const th = head.map((h) => `<th class="${h.endsWith("#") ? "num" : ""}">${h.replace(/#$/, "")}</th>`).join("");
@@ -114,12 +117,13 @@ async function api(path, init) {
 function alertText(a) {
   const k = a.kind, t = Object.keys(k)[0], v = k[t];
   switch (t) {
-    case "Syscall": return [`${v.high_priority ? "High-priority syscall" : "Syscall"} ${v.nr}${v.uid_mismatch ? " (wrong UID)" : ""}`, `${esc(v.comm)} pid ${v.pid}`];
+    case "Syscall": return [`${v.high_priority ? "High-priority syscall" : "Syscall"} ${esc(sysName(v.nr))}${v.uid_mismatch ? " (wrong UID)" : ""}`, `${esc(v.comm)} pid ${v.pid}`];
     case "ConnectDenied": return ["Connect to unapproved address", `${esc(v.comm)} pid ${v.pid} → ${esc(v.dest)}`];
     case "DropBurst": return ["Drop burst", `if ${v.ifindex}: ${v.drops} drops in ${(v.window_ns / 1e6).toFixed(0)} ms`];
     case "SignalOutOfRange": return ["Signal out of range", `${esc(v.signal)} = ${v.value} (allowed ${v.min} to ${v.max})`];
     case "CanTimeout": return ["CAN id silent", `${canKey(v.can_key)} silent ${(v.silent_ns / 1e6).toFixed(0)} ms`];
     case "SequenceGap": return ["Missing sequence ids", `${v.missing} events shed or lost after the kernel`];
+    case "KernelLoss": return ["Kernel ring buffer full", `${fmtN(v.lost)} events could not be reserved`];
   }
   return [t, ""];
 }
@@ -171,7 +175,7 @@ function render(res) {
 
   const now = k ? k.timestamp_ns : 0;
   $("signals").innerHTML = table(["Signal", "Value#", "Unit", "Age#"], Object.entries(s.signals).map(([n, v]) =>
-    `<tr><td>${esc(n)}</td><td class="num mono ${s.derived.signals_out_of_range.includes(n) ? "bad" : ""}">${Number(v.value).toFixed(2)}</td><td>${esc(v.unit)}</td><td class="num mono">${((now - v.ts) / 1e6).toFixed(0)} ms</td></tr>`),
+    `<tr><td>${esc(n)}</td><td class="num mono ${s.derived.signals_out_of_range.includes(n) ? "bad" : ""}">${v.label ? `${esc(v.label)} <span class="dim">(${Number(v.value)})</span>` : Number(v.value).toFixed(2)}</td><td>${esc(v.unit)}</td><td class="num mono">${((now - v.ts) / 1e6).toFixed(0)} ms</td></tr>`),
     {empty: "No decoded signals (no CAN frames matching the DBC yet)."});
   const canRows = [];
   for (const [ifx, ids] of Object.entries(s.can)) for (const [id, f] of Object.entries(ids)) {
@@ -184,7 +188,7 @@ function render(res) {
     {empty: "No kernel drops recorded."});
   const procRows = Object.entries(s.processes).map(([pid, p]) => {
     const socks = Object.entries(s.sockets[pid] || {}).map(([d, st]) => `${esc(d)} (${st.denied} denied)`).join(", ");
-    return `<tr><td class="mono">${pid}</td><td>${esc(p.comm)}</td><td class="mono">${p.uid}</td><td class="mono">${Object.entries(p.alerts_by_syscall).map(([nr, n]) => `${nr}×${n}`).join(" ")}</td><td class="bad wrap">${socks}</td></tr>`;
+    return `<tr><td class="mono">${pid}</td><td>${esc(p.comm)}</td><td class="mono">${p.uid}</td><td class="mono">${Object.entries(p.alerts_by_syscall).map(([nr, n]) => `${esc(SYS[nr] || nr)}×${n}`).join(" ")}</td><td class="bad wrap">${socks}</td></tr>`;
   });
   $("procs").innerHTML = table(["Pid", "Comm", "Uid", "Flagged syscalls", "Denied connects"], procRows, {empty: "No security events recorded."});
   const al = [...s.derived.alerts].reverse();
@@ -198,7 +202,7 @@ async function loadEvents() {
   const from = Math.max(0, cursor - 25);
   const evs = await api(`/api/gateways/${gw}/events?from=${from}&limit=${cursor - from}`);
   $("events").innerHTML = table(["#", "Kernel time#", "Kind", "If", "Code", "Data"], evs.reverse().map((e) =>
-    `<tr><td class="num mono">${fmtN(e.index)}</td><td class="num mono">${secs(e.timestamp_ns)}</td><td class="${e.kind === 2 ? "bad" : e.kind === 3 ? "warn" : ""}">${KIND[e.kind] || e.kind}</td><td class="mono">${e.ifindex}</td><td class="mono">${e.kind === 1 ? canKey(e.code | ((e.flags & 1) ? 0x80000000 : 0)) : e.code}</td><td class="mono">${e.data.slice(0, 24)}${e.data.length > 24 ? "…" : ""}</td></tr>`),
+    `<tr><td class="num mono">${fmtN(e.index)}</td><td class="num mono">${secs(e.timestamp_ns)}</td><td class="${e.kind === 2 ? "bad" : e.kind === 3 ? "warn" : ""}">${KIND[e.kind] || e.kind}</td><td class="mono">${e.ifindex}</td><td class="mono">${e.kind === 1 ? canKey(e.code | ((e.flags & 1) ? 0x80000000 : 0)) : esc(e.syscall || e.code)}</td><td class="mono">${e.dest ? "→ " + esc(e.dest) : e.data.slice(0, 24) + (e.data.length > 24 ? "…" : "")}</td></tr>`),
     {empty: "Cursor is at the start of the log."});
 }
 
@@ -236,6 +240,10 @@ async function tick() {
     if (gw) {
       timeline = await api(`/api/gateways/${gw}/timeline`);
       len = timeline.len;
+      if (timeline.arch !== sysArch) {
+        sysArch = timeline.arch;
+        SYS = sysArch === "unknown" ? {} : await api(`/api/syscalls/${sysArch}`);
+      }
       if (!$("cf-to").value) { $("cf-from").value = 0; $("cf-to").value = len; }
       if (live) await seek("");
       else drawTimeline();

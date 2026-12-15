@@ -30,6 +30,10 @@ syscalls = "0.8"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = "0.30"
+# TLS for wss:// (aws-lc-rs provider: includes the post-quantum hybrid key exchange).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+webpki-roots = "1"
 toml = "1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -40,3 +44,4 @@ edge-store = { path = "../edge-store" }
 edge-twin = { workspace = true }
 axum = "0.8"
 serde_json = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }

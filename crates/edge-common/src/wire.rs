@@ -67,6 +67,8 @@ pub enum WireError {
     UnsupportedVersion(u16),
     BadChecksum,
     LengthMismatch,
+    Unsigned,
+    BadSignature,
 }
 
 impl core::fmt::Display for WireError {
@@ -76,6 +78,8 @@ impl core::fmt::Display for WireError {
             WireError::BadMagic => write!(f, "bad magic"),
             WireError::UnsupportedVersion(v) => write!(f, "unsupported wire version {v}"),
             WireError::BadChecksum => write!(f, "checksum mismatch"),
+            WireError::Unsigned => write!(f, "batch is not signed"),
+            WireError::BadSignature => write!(f, "batch signature does not match the gateway's token"),
             WireError::LengthMismatch => write!(f, "event count does not match length"),
         }
     }
@@ -135,6 +139,18 @@ pub struct BatchHeader {
     pub kernel_lost: u64,
     /// Events suppressed by edge load shedding (cumulative for this epoch).
     pub shed: u64,
+    /// Id of the batch the uplink sent before this one (patched on every
+    /// send; 0 = none). The store applies a batch only when it already holds
+    /// `prev_batch_id`, so transports that can reorder or lose datagrams
+    /// (MQTT-SN over UDP) still deliver every batch exactly once and in order.
+    pub prev_batch_id: u64,
+}
+
+/// `flags` bits in the batch header.
+pub mod batch_flags {
+    /// A 32-byte HMAC-SHA256 over the whole encoded batch (CRC included)
+    /// follows the CRC, keyed with the gateway's secret token.
+    pub const SIGNED: u16 = 1 << 0;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -144,13 +160,24 @@ pub struct Batch {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"EGB1");
-const VERSION: u16 = 1;
-/// magic(4) version(2) reserved(2) gateway(8) epoch(4) count(4) batch_id(8)
-/// offset(8) sent(8) lost(8) shed(8)
-pub const BATCH_HEADER_LEN: usize = 64;
+const VERSION: u16 = 2;
+/// magic(4) version(2) flags(2) gateway(8) epoch(4) count(4) batch_id(8)
+/// offset(8) sent(8) lost(8) shed(8) prev(8)
+pub const BATCH_HEADER_LEN: usize = 72;
+const FLAGS_OFFSET: usize = 6;
 const SENT_WALL_OFFSET: usize = 40;
+const PREV_OFFSET: usize = 64;
 /// Trailing CRC32 over everything before it.
 const CRC_LEN: usize = 4;
+/// HMAC-SHA256 trailer of signed batches.
+pub const MAC_LEN: usize = 32;
+
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+
+fn mac(key: &[u8]) -> HmacSha256 {
+    use hmac::Mac;
+    HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length")
+}
 
 impl Batch {
     pub fn encoded_len(n_events: usize) -> usize {
@@ -172,6 +199,8 @@ impl Batch {
         out.extend_from_slice(&h.sent_wall_ns.to_le_bytes());
         out.extend_from_slice(&h.kernel_lost.to_le_bytes());
         out.extend_from_slice(&h.shed.to_le_bytes());
+        debug_assert_eq!(out.len(), PREV_OFFSET);
+        out.extend_from_slice(&h.prev_batch_id.to_le_bytes());
         debug_assert_eq!(out.len(), BATCH_HEADER_LEN);
         for e in &self.events {
             encode_event(e, &mut out);
@@ -181,17 +210,65 @@ impl Batch {
         out
     }
 
-    /// Rewrite `sent_wall_ns` in an already encoded batch (and fix the CRC), so a
-    /// batch replayed from the WAL carries its real send time.
+    /// Rewrite `sent_wall_ns` in an already encoded, unsigned batch (and fix
+    /// the CRC), so a batch replayed from the WAL carries its real send time.
     pub fn patch_sent_wall_ns(buf: &mut [u8], sent_wall_ns: u64) -> Result<(), WireError> {
+        Self::patch_for_send(buf, sent_wall_ns, None)
+    }
+
+    /// Stamp the send-time fields (`sent_wall_ns` and, if given,
+    /// `prev_batch_id`) into an unsigned encoded batch and fix its CRC.
+    pub fn patch_for_send(buf: &mut [u8], sent_wall_ns: u64, prev_batch_id: Option<u64>) -> Result<(), WireError> {
         if buf.len() < BATCH_HEADER_LEN + CRC_LEN {
             return Err(WireError::Truncated);
         }
         buf[SENT_WALL_OFFSET..SENT_WALL_OFFSET + 8].copy_from_slice(&sent_wall_ns.to_le_bytes());
+        if let Some(p) = prev_batch_id {
+            buf[PREV_OFFSET..PREV_OFFSET + 8].copy_from_slice(&p.to_le_bytes());
+        }
         let body = buf.len() - CRC_LEN;
         let crc = crc32fast::hash(&buf[..body]);
         buf[body..].copy_from_slice(&crc.to_le_bytes());
         Ok(())
+    }
+
+    /// Sign an unsigned encoded batch with the gateway's secret: sets the
+    /// SIGNED flag, fixes the CRC and appends HMAC-SHA256 over all of it.
+    pub fn sign(buf: &mut Vec<u8>, key: &[u8]) -> Result<(), WireError> {
+        use hmac::Mac;
+        if buf.len() < BATCH_HEADER_LEN + CRC_LEN {
+            return Err(WireError::Truncated);
+        }
+        let flags = u16::from_le_bytes([buf[FLAGS_OFFSET], buf[FLAGS_OFFSET + 1]]) | batch_flags::SIGNED;
+        buf[FLAGS_OFFSET..FLAGS_OFFSET + 2].copy_from_slice(&flags.to_le_bytes());
+        let body = buf.len() - CRC_LEN;
+        let crc = crc32fast::hash(&buf[..body]);
+        buf[body..].copy_from_slice(&crc.to_le_bytes());
+        let mut m = mac(key);
+        m.update(buf);
+        buf.extend_from_slice(&m.finalize().into_bytes());
+        Ok(())
+    }
+
+    /// True if the batch carries an HMAC trailer.
+    pub fn is_signed(buf: &[u8]) -> bool {
+        buf.len() > FLAGS_OFFSET + 1
+            && u16::from_le_bytes([buf[FLAGS_OFFSET], buf[FLAGS_OFFSET + 1]]) & batch_flags::SIGNED != 0
+    }
+
+    /// Check the HMAC of a signed batch in constant time.
+    pub fn verify(buf: &[u8], key: &[u8]) -> Result<(), WireError> {
+        use hmac::Mac;
+        if !Self::is_signed(buf) {
+            return Err(WireError::Unsigned);
+        }
+        if buf.len() < BATCH_HEADER_LEN + CRC_LEN + MAC_LEN {
+            return Err(WireError::Truncated);
+        }
+        let (data, tag) = buf.split_at(buf.len() - MAC_LEN);
+        let mut m = mac(key);
+        m.update(data);
+        m.verify_slice(tag).map_err(|_| WireError::BadSignature)
     }
 
     /// Read just the header (after validating magic, version, length and CRC).
@@ -209,10 +286,12 @@ impl Batch {
             return Err(WireError::UnsupportedVersion(version));
         }
         let count = u32_at(20) as usize;
-        if buf.len() != Self::encoded_len(count) {
+        let signed = Self::is_signed(buf);
+        let len = Self::encoded_len(count);
+        if buf.len() != len + if signed { MAC_LEN } else { 0 } {
             return Err(WireError::LengthMismatch);
         }
-        let body = buf.len() - CRC_LEN;
+        let body = len - CRC_LEN;
         if crc32fast::hash(&buf[..body]) != u32_at(body) {
             return Err(WireError::BadChecksum);
         }
@@ -224,6 +303,7 @@ impl Batch {
             sent_wall_ns: u64_at(40),
             kernel_lost: u64_at(48),
             shed: u64_at(56),
+            prev_batch_id: u64_at(PREV_OFFSET),
         };
         Ok((header, count))
     }
@@ -270,6 +350,7 @@ mod tests {
                 sent_wall_ns: 0,
                 kernel_lost: 1,
                 shed: 2,
+                prev_batch_id: 98,
             },
             events: (0..n).map(ev).collect(),
         }
@@ -308,6 +389,24 @@ mod tests {
         let d = Batch::decode(&enc).unwrap();
         assert_eq!(d.header.sent_wall_ns, 1_700_000_000_000_000_000);
         assert_eq!(d.events, batch(2).events);
+    }
+
+    #[test]
+    fn signed_batches_verify_only_with_the_right_key() {
+        let mut enc = batch(3).encode();
+        Batch::patch_for_send(&mut enc, 42, Some(97)).unwrap();
+        Batch::sign(&mut enc, b"gateway secret").unwrap();
+        assert!(Batch::is_signed(&enc));
+        assert_eq!(enc.len(), Batch::encoded_len(3) + MAC_LEN);
+        Batch::verify(&enc, b"gateway secret").unwrap();
+        assert_eq!(Batch::verify(&enc, b"other secret"), Err(WireError::BadSignature));
+        let d = Batch::decode(&enc).unwrap();
+        assert_eq!((d.header.sent_wall_ns, d.header.prev_batch_id), (42, 97));
+        // Tampering with any byte breaks the signature (and usually the CRC).
+        let mut bad = enc.clone();
+        bad[BATCH_HEADER_LEN + 1] ^= 1;
+        assert_eq!(Batch::verify(&bad, b"gateway secret"), Err(WireError::BadSignature));
+        assert_eq!(Batch::verify(&batch(1).encode(), b"gateway secret"), Err(WireError::Unsigned));
     }
 
     #[test]

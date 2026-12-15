@@ -9,6 +9,7 @@ license.workspace = true
 edge-common = { workspace = true, features = ["std"] }
 serde = { workspace = true }
 postcard = { workspace = true }
+syscalls = { version = "0.8", default-features = false, features = ["x86_64", "aarch64"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]

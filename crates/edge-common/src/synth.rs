@@ -150,6 +150,8 @@ impl Synth {
                 e.payload[2] = (temp + 40) as u8;
                 e.payload[3] = 0;
                 e.payload[4] = (self.rng.below(100)) as u8;
+                // Gear: Drive, or Neutral once the engine protects itself.
+                e.payload[5] = if temp > 120 { 2 } else { 3 };
             }
             4..=6 => {
                 if let Some(inc) = &self.cfg.incident {
