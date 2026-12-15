@@ -1,0 +1,3 @@
+# Fill in after the first download: `make edge-agent-legal-info` prints the
+# computed hashes, or take the tarball's from the release's SHA256SUMS.
+sha256  9683d2e1dc2d0975d3714bded7a71842ad27446e77c1c73bfddc07fa48ee7087  LICENSE

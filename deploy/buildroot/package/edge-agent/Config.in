@@ -1,0 +1,19 @@
+config BR2_PACKAGE_EDGE_AGENT
+	bool "edge-agent"
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	depends on BR2_aarch64 || BR2_x86_64
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	select BR2_PACKAGE_HOST_RUSTC
+	help
+	  eBPF edge gateway agent: captures SocketCAN traffic, kernel
+	  packet drops and out-of-policy syscalls with eBPF and streams
+	  them to the edge-twin event store. Built from source; the eBPF
+	  object comes from the release tarball of the same version.
+
+	  Needs Rust 1.98 or newer (host-rust) and a kernel with the
+	  options in board/linux-bpf.fragment.
+
+	  https://github.com/Y2marcos/ebpf-edge-twin
+
+comment "edge-agent needs an aarch64 or x86_64 toolchain with threads"
+	depends on !(BR2_aarch64 || BR2_x86_64) || !BR2_TOOLCHAIN_HAS_THREADS

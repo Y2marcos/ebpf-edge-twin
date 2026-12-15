@@ -2,3 +2,4 @@
 /probes/target
 /data
 *.seg
+/dist

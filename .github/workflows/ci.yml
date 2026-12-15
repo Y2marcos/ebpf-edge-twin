@@ -94,3 +94,49 @@ jobs:
       - run: scripts/build-probes.sh
       - run: cargo +stable build --release -p edge-agent -p edge-store
       - run: nproc && lscpu | grep 'Model name' && scripts/bench-overhead.sh
+
+  # Release tarballs for aarch64 (Raspberry Pi CM4, i.MX8M Plus) and x86_64,
+  # linked against glibc 2.31. The aarch64 binaries are run end to end under
+  # qemu-user. Pushing a tag v* publishes them as a GitHub release.
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Install zig, cargo-zigbuild, bpf-linker and qemu-user
+        run: |
+          pip install ziglang cargo-zigbuild
+          curl -sSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | zstd -d | sudo tar -x -C /usr/local/bin
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user libc6-arm64-cross
+      - run: rustup default stable && scripts/build-release.sh
+      - name: Run the aarch64 build under qemu
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+        run: |
+          mkdir -p /tmp/a && tar xzf dist/*-aarch64-linux-gnu.tar.gz -C /tmp/a --strip-components 1
+          file /tmp/a/bin/edge-agent
+          qemu-aarch64 /tmp/a/bin/edge-store --listen 127.0.0.1:7070 --data /tmp/a/store --no-fsync &
+          sleep 2
+          qemu-aarch64 /tmp/a/bin/edge-agent --simulate --sim-rate 2000 --run-for 8 \
+            --gateway-id 00c0ffee000a6400 --wal-dir /tmp/a/wal --store-url ws://127.0.0.1:7070/ingest
+          curl -sf 127.0.0.1:7070/api/gateways/00c0ffee000a6400/timeline \
+            | python3 -c 'import json,sys; t=json.load(sys.stdin); print(t["len"], "events, arch", t["arch"]); assert t["len"] > 5000 and t["arch"] == "aarch64"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edge-twin-release
+          path: dist/
+      - name: Publish the release (tags v* only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --title "$GITHUB_REF_NAME" --generate-notes
