@@ -4,8 +4,8 @@
 gateway_id = "00c0ffee00000001"
 # Event store ingest endpoint (WebSocket).
 store_url = "ws://twin.example.internal:7070/ingest"
-# IPv4 destinations that audited services (check_connect = true) may connect to.
-connect_allow = ["10.0.0.1", "10.0.0.2"]
+# IPv4 and IPv6 destinations that audited services (check_connect = true) may connect to.
+connect_allow = ["10.0.0.1", "10.0.0.2", "fd00::1"]
 
 [probes]
 # Built by scripts/build-probes.sh, installed next to the agent.

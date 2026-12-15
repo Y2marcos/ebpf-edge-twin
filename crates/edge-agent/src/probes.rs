@@ -9,6 +9,7 @@ use aya::programs::{tc, BtfTracePoint, RawTracePoint, SchedClassifier, TcAttachT
 use aya::{Ebpf, EbpfLoader};
 use edge_common::{stat, CommKey, SkbLayout, SyscallPolicy, TelemetryEvent};
 use std::ffi::CString;
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
@@ -55,9 +56,23 @@ impl Probes {
             }
         }
         {
-            let mut m: BpfHashMap<_, u32, u8> = BpfHashMap::try_from(ebpf.map_mut("CONNECT_ALLOW").context("CONNECT_ALLOW map")?)?;
+            let mut v4: BpfHashMap<_, u32, u8> = BpfHashMap::try_from(ebpf.map_mut("CONNECT_ALLOW").context("CONNECT_ALLOW map")?)?;
             for ip in &cfg.connect_allow {
-                m.insert(&u32::from_ne_bytes(ip.octets()), &1, 0)?;
+                // IPv4-mapped IPv6 destinations are checked against the IPv4 list.
+                let v = match ip {
+                    IpAddr::V4(a) => Some(*a),
+                    IpAddr::V6(a) => a.to_ipv4_mapped(),
+                };
+                if let Some(a) = v {
+                    v4.insert(&u32::from_ne_bytes(a.octets()), &1, 0)?;
+                }
+            }
+            let mut v6: BpfHashMap<_, [u8; 16], u8> =
+                BpfHashMap::try_from(ebpf.map_mut("CONNECT_ALLOW6").context("CONNECT_ALLOW6 map")?)?;
+            for ip in &cfg.connect_allow {
+                if let IpAddr::V6(a) = ip {
+                    v6.insert(&a.octets(), &1, 0)?;
+                }
             }
         }
 

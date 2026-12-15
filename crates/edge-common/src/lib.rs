@@ -61,8 +61,8 @@ pub mod alert_flags {
     pub const SYSCALL_NOT_ALLOWED: u8 = 1 << 0;
     /// The comm matched a policy, but it runs under a different UID.
     pub const UID_MISMATCH: u8 = 1 << 1;
-    /// `connect()` to an IPv4 address outside the allowlist.
-    /// The payload then holds the raw `sockaddr` (first 16 bytes).
+    /// `connect()` to an IPv4 or IPv6 address outside the allowlist.
+    /// The payload then holds the raw `sockaddr_in` / `sockaddr_in6`.
     pub const CONNECT_DENIED: u8 = 1 << 2;
     /// Alert raised for a security-sensitive syscall (execve, ptrace, ...).
     pub const HIGH_PRIORITY: u8 = 1 << 7;
@@ -75,9 +75,10 @@ pub mod alert_payload {
     pub const COMM_LEN: usize = 16;
     /// Real UID, u32 native endian.
     pub const UID: usize = 16;
-    /// First 16 bytes of the user `sockaddr` for `connect()` alerts.
+    /// The user `sockaddr` of `connect()` alerts: 16 bytes of `sockaddr_in`
+    /// or all 28 bytes of `sockaddr_in6`.
     pub const SOCKADDR: usize = 24;
-    pub const SOCKADDR_LEN: usize = 16;
+    pub const SOCKADDR_LEN: usize = 28;
     /// `payload_len` of every alert.
     pub const LEN: usize = SOCKADDR + SOCKADDR_LEN;
 }

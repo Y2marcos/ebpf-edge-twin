@@ -5,7 +5,7 @@ use crate::wal::WalConfig;
 use anyhow::{bail, Context};
 use edge_common::{policy_flags, CommKey, SyscallPolicy, ANY_UID};
 use serde::Deserialize;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -22,8 +22,8 @@ pub struct Config {
     pub wal: WalConfig,
     /// Services whose syscalls are audited.
     pub policies: Vec<PolicyConfig>,
-    /// IPv4 destinations audited services may `connect()` to.
-    pub connect_allow: Vec<Ipv4Addr>,
+    /// IPv4 and IPv6 destinations audited services may `connect()` to.
+    pub connect_allow: Vec<IpAddr>,
 }
 
 impl Default for Config {

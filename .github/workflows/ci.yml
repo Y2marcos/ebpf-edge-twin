@@ -33,3 +33,24 @@ jobs:
         with:
           name: edge-probes
           path: probes/target/bpfel-unknown-none/release/edge-probes
+
+  # Loads the real probes into the runner's kernel and checks CAN, CAN FD,
+  # drop and syscall capture end to end through the store's API.
+  kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Install bpf-linker and can-utils
+        run: |
+          curl -sSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | zstd -d | sudo tar -x -C /usr/local/bin
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq can-utils "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -qq can-utils
+      - run: scripts/build-probes.sh
+      - run: cargo +stable build --release -p edge-agent -p edge-store
+      - run: uname -r && scripts/kernel-test.sh

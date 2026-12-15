@@ -382,6 +382,9 @@ pub struct EventView {
     pid: u32,
     code: u32,
     data: String,
+    /// Destination of a denied `connect()`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dest: Option<String>,
 }
 
 impl EventView {
@@ -398,6 +401,10 @@ impl EventView {
             pid: e.ev.pid,
             code: e.ev.code,
             data,
+            dest: (e.ev.kind == edge_common::kind::SYSCALL_ALERT
+                && e.ev.flags & edge_common::alert_flags::CONNECT_DENIED != 0)
+                .then(|| edge_twin::engine::sockaddr_to_string(&e.ev))
+                .flatten(),
         }
     }
 }

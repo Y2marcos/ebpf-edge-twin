@@ -5,7 +5,7 @@
 //! * `kfree_skb` (BTF tracepoint): packets the kernel drops, with the exact
 //!   `enum skb_drop_reason`, interface and L3 header.
 //! * `sys_enter` (raw tracepoint): syscalls by allowlisted services that fall
-//!   outside their policy, plus `connect()` to unapproved IPv4 addresses.
+//!   outside their policy, plus `connect()` to unapproved IPv4 or IPv6 addresses.
 //!
 //! Every program emits one fixed-size [`TelemetryEvent`] into a single shared
 //! `BPF_MAP_TYPE_RINGBUF`. Stack use stays far below 512 bytes because the
@@ -59,6 +59,11 @@ static POLICY: HashMap<CommKey, SyscallPolicy> = HashMap::with_max_entries(64, 0
 /// Allowed IPv4 destinations for `connect()` (network byte order) -> 1.
 #[map]
 static CONNECT_ALLOW: HashMap<u32, u8> = HashMap::with_max_entries(256, 0);
+
+/// Allowed IPv6 destinations for `connect()` -> 1. IPv4-mapped addresses
+/// (::ffff:a.b.c.d) are checked against `CONNECT_ALLOW` instead.
+#[map]
+static CONNECT_ALLOW6: HashMap<[u8; 16], u8> = HashMap::with_max_entries(256, 0);
 
 /// (pid, nr, dest) -> last alert time; rate-limits repeated identical alerts.
 #[map]
@@ -261,6 +266,9 @@ fn try_kfree_skb(ctx: &BtfTracePointContext) -> Result<(), i32> {
 // ---------------------------------------------------------------------------
 // 3. Behavioural syscall auditing: raw_tp/sys_enter(struct pt_regs *, long id)
 
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+
 #[cfg(bpf_target_arch = "x86_64")]
 mod arch {
     pub const NR_CONNECT: u32 = 42;
@@ -302,16 +310,45 @@ fn try_sys_enter(ctx: &RawTracePointContext) -> Result<(), i32> {
     }
 
     let mut sockaddr = [0u8; alert_payload::SOCKADDR_LEN];
+    // Folded destination address, only used to tell rate-limited alerts apart.
     let mut dest_ip: u32 = 0;
     if nr == arch::NR_CONNECT && policy.flags & policy_flags::CHECK_CONNECT != 0 {
         let regs: u64 = ctx.arg(0);
         let uaddr: u64 = unsafe { bpf_probe_read_kernel((regs + arch::PT_REGS_ARG1 as u64) as *const u64) }?;
-        sockaddr = unsafe { bpf_probe_read_user(uaddr as *const [u8; 16]) }?;
-        let family = u16::from_ne_bytes([sockaddr[0], sockaddr[1]]);
-        if family == 2 {
-            // AF_INET: sin_addr at offset 4, network byte order.
-            dest_ip = u32::from_ne_bytes([sockaddr[4], sockaddr[5], sockaddr[6], sockaddr[7]]);
+        // Read sockaddr_in first: a 16-byte buffer may end right at a page
+        // boundary, so the 28-byte sockaddr_in6 is only read when it is one.
+        let sin: [u8; 16] = unsafe { bpf_probe_read_user(uaddr as *const [u8; 16]) }?;
+        let family = u16::from_ne_bytes([sin[0], sin[1]]);
+        if family == AF_INET {
+            let mut j = 0;
+            while j < 16 {
+                sockaddr[j] = sin[j];
+                j += 1;
+            }
+            // sin_addr at offset 4, network byte order.
+            dest_ip = u32::from_ne_bytes([sin[4], sin[5], sin[6], sin[7]]);
             if unsafe { CONNECT_ALLOW.get(&dest_ip) }.is_none() {
+                flags |= alert_flags::CONNECT_DENIED;
+            }
+        } else if family == AF_INET6 {
+            sockaddr = unsafe { bpf_probe_read_user(uaddr as *const [u8; 28]) }?;
+            // sin6_addr at offset 8.
+            let mut a = [0u8; 16];
+            let mut j = 0;
+            while j < 16 {
+                a[j] = sockaddr[8 + j];
+                j += 1;
+            }
+            let w = |i: usize| u32::from_ne_bytes([a[i], a[i + 1], a[i + 2], a[i + 3]]);
+            let mapped = w(0) == 0 && w(4) == 0 && a[8] == 0 && a[9] == 0 && a[10] == 0xff && a[11] == 0xff;
+            let allowed = if mapped {
+                dest_ip = w(12);
+                unsafe { CONNECT_ALLOW.get(&dest_ip) }.is_some()
+            } else {
+                dest_ip = w(0) ^ w(4) ^ w(8) ^ w(12);
+                unsafe { CONNECT_ALLOW6.get(&a) }.is_some()
+            };
+            if !allowed {
                 flags |= alert_flags::CONNECT_DENIED;
             }
         }

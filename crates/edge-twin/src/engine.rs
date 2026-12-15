@@ -320,14 +320,20 @@ pub fn alert_identity(ev: &edge_common::TelemetryEvent) -> (String, u32) {
     (comm, uid)
 }
 
-/// Render the `sockaddr` captured for a denied connect as "ip:port".
+/// Render the `sockaddr` captured for a denied connect as "ip:port" or
+/// "[ipv6]:port".
 pub fn sockaddr_to_string(ev: &edge_common::TelemetryEvent) -> Option<String> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     let sa = &ev.payload[alert_payload::SOCKADDR..alert_payload::SOCKADDR + alert_payload::SOCKADDR_LEN];
     let family = u16::from_le_bytes([sa[0], sa[1]]);
     let port = u16::from_be_bytes([sa[2], sa[3]]);
     match family {
-        2 => Some(format!("{}.{}.{}.{}:{port}", sa[4], sa[5], sa[6], sa[7])), // AF_INET
-        10 => Some(format!("[ipv6]:{port}")), // AF_INET6: address does not fit in 16 bytes
+        2 => Some(SocketAddrV4::new(Ipv4Addr::new(sa[4], sa[5], sa[6], sa[7]), port).to_string()),
+        10 => {
+            let a: [u8; 16] = sa[8..24].try_into().unwrap();
+            let scope = u32::from_le_bytes(sa[24..28].try_into().unwrap());
+            Some(SocketAddrV6::new(Ipv6Addr::from(a), port, 0, scope).to_string())
+        }
         _ => None,
     }
 }
@@ -342,5 +348,39 @@ fn l3_protocol(ev: &edge_common::TelemetryEvent) -> Option<u16> {
         4 => Some(0x0800),
         6 => Some(0x86DD),
         _ => Some(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edge_common::{kind, TelemetryEvent};
+
+    fn connect_alert(sockaddr: &[u8]) -> TelemetryEvent {
+        let mut e = TelemetryEvent::zeroed();
+        e.kind = kind::SYSCALL_ALERT;
+        e.flags = alert_flags::CONNECT_DENIED;
+        e.payload[alert_payload::SOCKADDR..alert_payload::SOCKADDR + sockaddr.len()].copy_from_slice(sockaddr);
+        e
+    }
+
+    #[test]
+    fn renders_ipv4_and_ipv6_destinations() {
+        let mut sin = [0u8; 16];
+        sin[..2].copy_from_slice(&2u16.to_le_bytes());
+        sin[2..4].copy_from_slice(&4444u16.to_be_bytes());
+        sin[4..8].copy_from_slice(&[203, 0, 113, 7]);
+        assert_eq!(sockaddr_to_string(&connect_alert(&sin)).as_deref(), Some("203.0.113.7:4444"));
+
+        let mut sin6 = [0u8; 28];
+        sin6[..2].copy_from_slice(&10u16.to_le_bytes());
+        sin6[2..4].copy_from_slice(&443u16.to_be_bytes());
+        sin6[8..24].copy_from_slice(&"2001:db8::7".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        assert_eq!(sockaddr_to_string(&connect_alert(&sin6)).as_deref(), Some("[2001:db8::7]:443"));
+
+        sin6[8..24].copy_from_slice(&"::ffff:10.0.0.9".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        assert_eq!(sockaddr_to_string(&connect_alert(&sin6)).as_deref(), Some("[::ffff:10.0.0.9]:443"));
+
+        assert_eq!(sockaddr_to_string(&connect_alert(&[1, 0])), None);
     }
 }
