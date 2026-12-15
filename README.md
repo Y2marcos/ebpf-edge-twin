@@ -4,7 +4,7 @@ An embedded Linux gateway that captures SocketCAN traffic, silent kernel packet 
 
 Everything is Rust. The kernel probes are written with [aya](https://aya-rs.dev) (`aya-ebpf`, `no_std`) and compiled to BPF bytecode on the build host, so the gateway's root filesystem needs no LLVM, clang, libbpf or kernel headers: just one agent binary, one BPF object and a kernel built with BTF.
 
-Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI, and the repository has a Yocto layer and a Buildroot external tree for putting the agent into a board image. The gateway's monitoring overhead is measured in CI: 1.3% of one core at 10,000 CAN frames/s.
+Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI, and the repository has a Yocto layer and a Buildroot external tree for putting the agent into a board image. The gateway's monitoring overhead is measured in CI on every push: 1.3% to 2.4% of one core at 10,000 CAN frames/s, against a target of 3%.
 
 ![The UI: fleet view, one gateway's twin, scrubbing back to an incident, an alert marker, side-by-side counterfactual replay](docs/screenshots/twin-demo.gif)
 
@@ -61,7 +61,7 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 | TLS and tokens | `wss://` with a private CA; a gateway with the wrong token is refused and nothing is stored; with the right token everything arrives | same file |
 | Anomaly detection | On a 30 s synthetic recording with a scripted incident, the learned baselines flag the overheating engine about 1.5 s before the fixed DBC limit, a spoofed engine id (flooding and an impossible rpm), a silent id and a drop burst, once each, with no other alert | `crates/edge-twin/tests/replay.rs` |
 | Docker Compose demo | Store plus three gateways (WebSocket, MQTT-SN, and one with a nearly full ring buffer), all with signed batches; the fleet API reports the loaded one as degraded and the others as ok | job `docker` in CI |
-| Gateway CPU overhead | 1.31% of one core at 10,000 CAN frames/s on `vcan0` for 30 s (agent 0.96%, eBPF programs 0.34%); the job fails above 3% | job `overhead` in CI, x86_64 runner, Linux 7.0 |
+| Gateway CPU overhead | 1.31% to 2.39% of one core at 10,000 CAN frames/s on `vcan0` for 30 s, depending on the runner (agent 0.96% to 1.66%, eBPF programs 0.34% to 0.73%); the job fails above 3% | job `overhead` in CI, x86_64 runner, Linux 7.0 |
 | arm64 release build | Agent and store cross-compiled for `aarch64-unknown-linux-gnu` against glibc 2.31; the arm64 agent runs end to end under `qemu-aarch64` (simulated traffic into the store, twin reports architecture `aarch64`) | job `release` in CI |
 | Seek speed, 1M events | p99 5.2 ms in memory, p99 6.1 ms from the on-disk store (target 150 ms) | Build VM |
 | Real CAN hardware and boards, LTE latency, Yocto and Buildroot images | Not done yet: needs a CM4 or i.MX8 board, a CAN bus and a cellular link. The Yocto and Buildroot files have not been built into an image | |
@@ -444,7 +444,7 @@ All screenshots were taken from this code: the simulated gateways `00c0ffee00000
 | Event drop rate | 0% ring-buffer drops under burst | 0 reserve failures and contiguous sequence ids, including 4,000 CAN frames and drop bursts in CI | `STATS` map, twin `KernelLoss` and `SequenceGap` alerts, `scripts/kernel-test.sh` |
 | Delivery | Exactly once, in order | Exactly once and in order over WebSocket with a mid-stream cut, and over MQTT-SN with 5% loss each way plus reordering | `crates/edge-agent/tests/partition.rs` |
 | Twin sync latency | < 50 ms p99 LAN, < 250 ms LTE | Under 1 ms p99 on loopback with an idle host | `GET /api/metrics`; LAN and LTE need the real network |
-| Gateway CPU overhead | < 3% of one core at 10,000 frames/s | 1.31% of one core on a GitHub runner (x86_64, Linux 7.0): agent 0.96%, BPF programs 0.34% (758,221 runs, 137 ns each). Not yet measured on a CM4 or i.MX8 | `scripts/bench-overhead.sh` (CI job `overhead`, fails above 3%): agent CPU from `/proc/<pid>/stat`, BPF run time from the kernel's statistics with `kernel.bpf_stats_enabled=1`. `scripts/bench-cpu.sh` does the same with `pidstat` and `bpftool` on a board where the agent already runs |
+| Gateway CPU overhead | < 3% of one core at 10,000 frames/s | 1.31% to 2.39% of one core on GitHub runners (x86_64, Linux 7.0), varying between runs with the runner's CPU: agent 0.96% to 1.66%, BPF programs 0.34% to 0.73% (137 to 294 ns per run). Not yet measured on a CM4 or i.MX8, whose cores are slower | `scripts/bench-overhead.sh` (CI job `overhead`, fails above 3%): agent CPU from `/proc/<pid>/stat`, BPF run time from the kernel's statistics with `kernel.bpf_stats_enabled=1`. `scripts/bench-cpu.sh` does the same with `pidstat` and `bpftool` on a board where the agent already runs |
 | Anomaly detection | Catch faults without hand-set limits, no false alarms | All four scripted faults caught once each, nothing else flagged (30 s, 300,000 events) | `tests/replay.rs::learned_baselines_catch_what_fixed_limits_miss` |
 
 ## Design decisions and deviations from the original design
