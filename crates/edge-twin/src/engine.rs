@@ -75,6 +75,10 @@ pub struct AnomalyRule {
     pub correlation_z: f64,
     /// Lower bound on that standard deviation, as a fraction of the DBC range.
     pub correlation_min_std_fraction: f64,
+    /// A flagged signal must agree with its peers this long before it can be
+    /// flagged again: a stuck sensor matches them whenever the real value
+    /// passes the stuck one, which is not a recovery.
+    pub correlation_rearm_ns: u64,
     /// Length of the rate buckets (frames per CAN id, drops per interface).
     pub rate_window_ns: u64,
     /// Complete buckets learned before rates are judged.
@@ -103,6 +107,7 @@ impl Default for AnomalyRule {
             min_std_fraction: 0.01,
             correlation_z: 6.0,
             correlation_min_std_fraction: 0.004,
+            correlation_rearm_ns: 30_000_000_000,
             rate_window_ns: 1_000_000_000,
             rate_warmup: 3,
             rate_memory: 60,
@@ -433,7 +438,7 @@ impl Twin {
                     if ss.normal_since_ns == 0 {
                         ss.normal_since_ns = ts.max(1);
                     }
-                    if ts.saturating_sub(ss.normal_since_ns) < self.rules.signal_rearm_ns {
+                    if ts.saturating_sub(ss.normal_since_ns) < rule.correlation_rearm_ns {
                         continue;
                     }
                     c.flagged = false;

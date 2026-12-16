@@ -1,6 +1,6 @@
 # eBPF Edge Gateway with a Time-Travel Digital Twin
 
-An embedded Linux gateway that captures SocketCAN traffic, silent kernel packet drops and out-of-policy syscalls with eBPF, survives uplink outages with a flash-safe write-ahead log, and streams everything over WebSocket or MQTT-SN to an event-sourced digital twin. The twin rebuilds the gateway's state at any past instant in a few milliseconds, learns what normal traffic looks like on each gateway and flags departures from it, points at where each incident began, and replays recorded incidents against modified detection rules side by side with production. A fleet view shows the health, loss counters and disk use of every gateway at once. Alerts go to Slack, webhooks or email with their root-cause hint; the store keeps each gateway within a disk budget with LZ4-packed segments; and new detection rules or eBPF probes reach the gateways over the air, signed offline, without a reflash.
+An embedded Linux gateway that captures SocketCAN traffic, silent kernel packet drops and out-of-policy syscalls with eBPF, survives uplink outages with a flash-safe write-ahead log, and streams everything over WebSocket or MQTT-SN (plain or inside DTLS) to an event-sourced digital twin. The twin rebuilds the gateway's state at any past instant in a few milliseconds, learns what normal traffic looks like on each gateway and flags departures from it, including a sensor that stops agreeing with its peers, points at where each incident began, and replays recorded incidents against modified detection rules side by side with production. A fleet view shows the health, loss counters and disk use of every gateway at once. The UI and API sit behind a sign-in with viewer and operator roles. Alerts go to Slack, webhooks or email with their root-cause hint, and wait on disk while a sink is down; the store keeps each gateway within a disk budget with LZ4-packed segments; and new detection rules or eBPF probes reach the gateways over the air, signed offline, without a reflash.
 
 Everything is Rust. The kernel probes are written with [aya](https://aya-rs.dev) (`aya-ebpf`, `no_std`) and compiled to BPF bytecode on the build host, so the gateway's root filesystem needs no LLVM, clang, libbpf or kernel headers: just one agent binary, one BPF object and a kernel built with BTF.
 
@@ -20,7 +20,7 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 - [Quick start without Docker](#quick-start-without-docker)
 - [Running on a real gateway](#running-on-a-real-gateway)
 - [Release builds for arm64 boards, Yocto and Buildroot](#release-builds-for-arm64-boards-yocto-and-buildroot)
-- [Security: tokens, signed batches and TLS](#security-tokens-signed-batches-and-tls)
+- [Security: tokens, signed batches, TLS, DTLS and sign-in](#security-tokens-signed-batches-tls-dtls-and-sign-in)
 - [The event record](#the-event-record)
 - [Layer 1: kernel probes](#layer-1-kernel-probes)
 - [Layer 2: edge agent](#layer-2-edge-agent)
@@ -47,9 +47,9 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 |---|---|---|
 | Kernel probes | `probes/` (`edge-probes`, `no_std`, BPF target) | TC classifier on `can0`/`vcan0` for CAN and CAN FD frames, `tp_btf/kfree_skb` for drops with the exact `enum skb_drop_reason`, `raw_tp/sys_enter` for per-service syscall allowlists and IPv4/IPv6 `connect()` destination checks. One shared `BPF_MAP_TYPE_RINGBUF`. |
 | Shared types | `crates/edge-common` | `TelemetryEvent` (96 bytes, `#[repr(C)]`, no padding) and map value types used by both kernel and user space; portable little-endian wire codec with optional HMAC signatures; the MQTT-SN packet codec; signed over-the-air manifests (Ed25519); a deterministic synthetic traffic generator. |
-| Edge agent | `crates/edge-agent` | Loads and attaches the probes, resolves kernel struct offsets from BTF, drains the ring buffer through Tokio `AsyncFd`, sheds load by CAN delta compression, writes batches to a bounded ring of preallocated 64 KiB WAL segments, and streams them over WebSocket (`ws://` or `wss://`) or MQTT-SN over UDP, signed with the gateway's token. Applies signed rule and probe updates over the air, with rollback. Also has a `--simulate` mode. |
-| Event store | `crates/edge-store` | Per-gateway segmented append-only log with strict `(epoch, ktime_ns, seq_id)` ordering, LZ4 packing of sealed segments and a per-gateway disk budget, a reorder window backed by a crash journal, exactly-once and in-order batch application on any transport, periodic twin snapshots, a persistent index of every alert, per-gateway tokens, TLS, an MQTT-SN endpoint, Prometheus metrics, alert notifications to Slack, webhooks and email, the over-the-air bundle server, the HTTP/WebSocket API and the web UI (fleet view and per-gateway twin). Also ships `edge-ota`, the bundle signing tool. |
-| Digital twin | `crates/edge-twin` | Pure state machine `S_t = f(S_{t-1}, E_t)`: DBC signal decoding with value tables, interface drop counters, process and connection tracking, syscall names per architecture, fixed-limit rules and learned-baseline anomaly detection, root-cause hints from the onset of every alert. Snapshot + delta seeking, scrubbing, and counterfactual replay. No clocks, no I/O. |
+| Edge agent | `crates/edge-agent` | Loads and attaches the probes, resolves kernel struct offsets from BTF, drains the ring buffer through Tokio `AsyncFd`, sheds load by CAN delta compression, writes batches to a bounded ring of preallocated 64 KiB WAL segments, and streams them over WebSocket (`ws://` or `wss://`) or MQTT-SN over UDP (`mqttsn://`, or encrypted with DTLS 1.2 as `mqttsn+dtls://`), signed with the gateway's token. Applies signed rule and probe updates over the air, with rollback. Also has a `--simulate` mode. |
+| Event store | `crates/edge-store` | Per-gateway segmented append-only log with strict `(epoch, ktime_ns, seq_id)` ordering, LZ4 packing of sealed segments and a per-gateway disk budget, a reorder window backed by a crash journal, exactly-once and in-order batch application on any transport, periodic twin snapshots, a persistent index of every alert, per-gateway tokens, TLS, MQTT-SN endpoints (plain and DTLS), sign-in with users, API tokens and roles, Prometheus metrics, alert notifications to Slack, webhooks and email with a persistent outbox, the over-the-air bundle server, the HTTP/WebSocket API and the web UI (fleet view and per-gateway twin). Also ships `edge-ota`, the bundle signing tool, and `edge-auth`, which makes users and API tokens. |
+| Digital twin | `crates/edge-twin` | Pure state machine `S_t = f(S_{t-1}, E_t)`: DBC signal decoding with value tables, interface drop counters, process and connection tracking, syscall names per architecture, fixed-limit rules and learned-baseline anomaly detection (per signal, per rate, and across correlated signals), root-cause hints from the onset of every alert. Snapshot + delta seeking, scrubbing, and counterfactual replay. No clocks, no I/O. |
 | Documentation | `docs/book` | mdBook site: quick start, architecture, operations guides, HTTP API and CLI reference, with the workspace rustdoc under `api/`. |
 | Packaging | `scripts/build-release.sh`, `deploy/yocto`, `deploy/buildroot` | glibc 2.31 compatible release tarballs for x86_64 and aarch64 with the matching probe object, a Yocto layer and a Buildroot external tree. |
 
@@ -57,7 +57,7 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 
 | Item | Result | Where |
 |---|---|---|
-| Workspace tests | 71 tests, all passing (`cargo test --workspace`), clippy clean with `-D warnings` | Build VM and GitHub Actions |
+| Workspace tests | 87 tests, all passing (`cargo test --workspace`), clippy clean with `-D warnings` | Build VM and GitHub Actions |
 | Probes compile to BPF | Yes: nightly Rust + bpf-linker 0.13, BPF CPU v3. Stack: classifier 152 B, kfree_skb 32 B, sys_enter 440 B (limit 512 B) | Build VM and GitHub Actions |
 | Probes pass the verifier and attach | Yes, all four programs (`can_ingress`, `can_egress`, `kfree_skb`, `sys_enter`) | Linux 6.18 (Firecracker VM) and Linux 7.0.0-1020-azure (GitHub runner) |
 | SocketCAN capture | Yes, on `vcan0` in CI: standard, extended (EFF), remote (RTR) and CAN FD frames with exact ids and data, plus 2,000 `cangen` frames in each direction with none missing | Linux 7.0, job `kernel` in `.github/workflows/ci.yml` (`scripts/kernel-test.sh`) |
@@ -67,8 +67,11 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 | Partition tolerance, WebSocket | 30,000 events written to the WAL with the store down, store started, link cut mid-stream and resumed: every event arrives exactly once, strictly ordered, no unexplained sequence gaps | `crates/edge-agent/tests/partition.rs` |
 | MQTT-SN over a bad link | 2,500 batches over a UDP relay that drops 5% of datagrams in each direction and reorders every seventh: every event arrives exactly once and in order | same file |
 | TLS and tokens | `wss://` with a private CA; a gateway with the wrong token is refused and nothing is stored; with the right token everything arrives | same file |
-| Anomaly detection | On a 30 s synthetic recording with a scripted incident, the learned baselines flag the overheating engine about 1.5 s before the fixed DBC limit, a spoofed engine id (flooding and an impossible rpm), a silent id and a drop burst, once each, with no other alert | `crates/edge-twin/tests/replay.rs` |
-| Docker Compose demo | Store plus three gateways (WebSocket, MQTT-SN, and one with a nearly full ring buffer), all with signed batches; the fleet API reports the loaded one as degraded and the others as ok | job `docker` in CI |
+| MQTT-SN over DTLS | The same lossy, reordering relay with DTLS 1.2: every event arrives exactly once and in order, and a sniffer on the link finds no MQTT-SN topic or batch in clear; a gateway with the wrong token cannot finish the handshake; the Docker demo's MQTT-SN gateway uses it | same file; job `docker` |
+| Sign-in | Pages redirect to `/login`, the API answers 401; sessions and bearer tokens get in; viewers cannot act; tampered cookies, cross-site posts and repeated wrong passwords are refused; agent endpoints stay on gateway tokens | `crates/edge-store/tests/auth.rs` |
+| Persistent alert outbox | With the sink down, alerts wait on disk and arrive in order once it is back; after a restart they are delivered without being raised again; old and excess entries are given up and counted | `notify.rs` tests |
+| Anomaly detection | On a 30 s synthetic recording with a scripted incident, the learned baselines flag the overheating engine about 1.5 s before the fixed DBC limit, a spoofed engine id (flooding and an impossible rpm), a silent id, a drop burst and a stuck wheel-speed sensor (only visible against the other three wheels), once each, with no other alert | `crates/edge-twin/tests/replay.rs` |
+| Docker Compose demo | Store plus three gateways (WebSocket, MQTT-SN over DTLS, and one with a nearly full ring buffer), all with signed batches; the fleet API reports the loaded one as degraded and the others as ok | job `docker` in CI |
 | Gateway CPU overhead | 1.31% to 2.39% of one core at 10,000 CAN frames/s on `vcan0` for 30 s, depending on the runner (agent 0.96% to 1.66%, eBPF programs 0.34% to 0.73%); the job fails above 3% | job `overhead` in CI, x86_64 runner, Linux 7.0 |
 | arm64 release build | Agent and store cross-compiled for `aarch64-unknown-linux-gnu` against glibc 2.31; the arm64 agent runs end to end under `qemu-aarch64` (simulated traffic into the store, twin reports architecture `aarch64`) | job `release` in CI |
 | Seek speed, 1M events | p99 5.2 ms in memory, p99 5.9 ms from plain on-disk segments, p99 9.1 ms from LZ4-packed segments (target 150 ms) | Build VM |
@@ -129,13 +132,14 @@ The [architecture chapter](docs/book/src/architecture.md) of the documentation f
 │   └── .cargo/config.toml      target, build-std, bpf-linker, BPF CPU v3
 ├── crates/
 │   ├── edge-common/            TelemetryEvent, map types, wire codec, MQTT-SN codec, OTA manifests, synthetic traffic
-│   ├── edge-agent/             agent binary: probes, BTF, shedder, WAL, uplinks (WebSocket, MQTT-SN), OTA client, simulator
-│   ├── edge-store/             store binary: segmented log, retention, snapshots, API, TLS, MQTT-SN, notifications,
-│   │                           OTA server, metrics, ui.html; edge-ota (bundle signing tool)
+│   ├── edge-agent/             agent binary: probes, BTF, shedder, WAL, uplinks (WebSocket, MQTT-SN, DTLS), OTA client, simulator
+│   ├── edge-store/             store binary: segmented log, retention, snapshots, API, TLS, MQTT-SN and DTLS, sign-in,
+│   │                           notifications with outbox, OTA server, metrics, ui.html; edge-ota, edge-auth
 │   └── edge-twin/              pure twin: DBC decoder, state, rules, root-cause hints, syscall names, replay
 ├── deploy/
 │   ├── agent.toml              commented agent configuration
 │   ├── alerts.example.toml     alert notifications: Slack, webhook, email
+│   ├── auth.example.toml       users and API tokens for the UI and API (--auth)
 │   ├── demo/                   tokens, agent configs, alerts, OTA demo key and rules, webhook receiver
 │   ├── yocto/meta-edge-twin/   Yocto layer: agent recipe (from source or from the release tarball), kernel config
 │   ├── buildroot/              Buildroot external tree: agent package, kernel config fragment
@@ -225,6 +229,7 @@ scripts/can-traffic.sh vcan0 10000      # about 10,000 frames/s with can-utils
 | `ws://host:7070/ingest` | WebSocket over TCP | Trusted networks, development |
 | `wss://host:7070/ingest` | WebSocket over TLS | Ethernet or Wi-Fi backhaul over untrusted networks |
 | `mqttsn://host:1884` | MQTT-SN over UDP | Lossy cellular links (LTE, NB-IoT) where TCP stalls; batches are sized to one datagram (`uplink.mqttsn_max_datagram`, default 1,400 bytes) |
+| `mqttsn+dtls://host:1885` | MQTT-SN inside DTLS 1.2 | The same links when the traffic must not be readable; the key is derived from the gateway token |
 
 **7. Impair the network** to test partition tolerance: `sudo scripts/netem.sh eth0 partition`, then `sudo scripts/netem.sh eth0 clear`.
 
@@ -248,7 +253,7 @@ The CI job `release` builds both tarballs on every push, runs the arm64 agent un
 
 Both follow the documented recipe and package conventions, but neither has been run through a full image build yet; the checksums are filled in once the first tagged release exists.
 
-## Security: tokens, signed batches and TLS
+## Security: tokens, signed batches, TLS, DTLS and sign-in
 
 **Per-gateway tokens.** The store's `--tokens` file lists one `<gateway id> <token>` per line (generate tokens with `openssl rand -hex 32`). The agent has the same token in `uplink.token` or `uplink.token_file`, and appends an HMAC-SHA256 over every batch, keyed with it. With a tokens file the store accepts a batch only if its gateway is listed and the signature matches that gateway's token, compared in constant time. So an unknown client cannot write at all, and a gateway can only write its own stream. Replayed batches are harmless: batch ids are strictly increasing, so a replay is acknowledged and ignored. Signing works the same on every transport, including MQTT-SN over plain UDP.
 
@@ -269,7 +274,18 @@ edge-store --data /var/lib/edge-store --tokens /etc/edge-store/tokens \
     --mqttsn-listen 0.0.0.0:1884
 ```
 
-MQTT-SN traffic is authenticated and tamper-proof through the signatures, but not encrypted. The read API and the UI have no login: run the store behind a reverse proxy with authentication, or on a network only operators can reach.
+**MQTT-SN over DTLS.** Plain MQTT-SN is authenticated and tamper-proof through the signatures, but readable. With `store_url = "mqttsn+dtls://host:1885"` on the agent and `--mqttsn-dtls-listen 0.0.0.0:1885` on the store, the same datagrams travel inside DTLS 1.2 (`TLS_PSK_WITH_AES_128_GCM_SHA256`, extended master secret). There are no certificates: the PSK identity is the gateway id and the key is derived from its token, so a gateway that is not in the tokens file cannot finish a handshake, and a session may only connect as the gateway it authenticated as. The PSK suite has no forward secrecy; `wss://` has.
+
+**Sign-in for the UI and API.** Without `--auth` the store is open to anyone who can reach it. With `--auth /etc/edge-store/auth.toml` every page and API call needs a user signed in on `/login` (Argon2id passwords, an `HttpOnly`, `SameSite=Strict` session cookie signed with HMAC-SHA256) or an API token (`Authorization: Bearer et_...`, stored only as its SHA-256). `viewer` reads everything and may run counterfactual replays; `operator` may also call endpoints with side effects. Agent ingest and the agent side of over-the-air updates stay on the gateway tokens. The file is re-read within seconds, so users and tokens are added or revoked without a restart; five wrong passwords lock a name out for a minute.
+
+```sh
+edge-auth user ana --role operator  >> /etc/edge-store/auth.toml   # asks for the password twice
+edge-auth token grafana             >> /etc/edge-store/auth.toml   # prints the token once
+edge-store --data /var/lib/edge-store --tokens /etc/edge-store/tokens --auth /etc/edge-store/auth.toml \
+    --tls-cert /etc/edge-store/cert.pem --tls-key /etc/edge-store/key.pem
+```
+
+The sample is `deploy/auth.example.toml`; details in [docs/book/src/security.md](docs/book/src/security.md).
 
 ## The event record
 
@@ -338,7 +354,8 @@ Source: `crates/edge-store/src/`.
 - **Exactly once, in order, on any transport.** A batch whose id is at or below the last applied id is a retransmission: it is acknowledged and ignored. A batch whose predecessor (`prev_batch_id`) has not been applied yet overtook it on the network: it is held in memory, unacknowledged, and applied as soon as the predecessor arrives. Acknowledgements are cumulative. Accepted events are written to a journal before the acknowledgement, so a crash while events are still inside the reorder window loses nothing.
 - **Snapshots (`snapshots.rs`).** A snapshot builder follows the log head and writes the full twin state every 10,000 events or 30 s of kernel time, whichever comes first (written atomically, checksummed). Because the policy uses event time, snapshot positions are themselves deterministic. Snapshots carry a format tag; after an upgrade that changes the twin's state, the store discards old snapshots and rebuilds them from the log at start-up.
 - **Alert index.** Every alert the head raises is appended to `alerts.jsonl` next to the log, so the UI can mark the whole recording, not only the recent alerts held in the twin state. On start-up the alerts of the replayed log tail are raised again and the file is rewritten to match.
-- **MQTT-SN endpoint (`mqttsn.rs`).** With `--mqttsn-listen` the store speaks MQTT-SN v1.2 itself (CONNECT, REGISTER, PUBLISH QoS 1, PINGREQ, DISCONNECT) for the topic `edge/<gateway id>/batches`, and sends PUBACK only once a batch is durably applied. Batches that arrive before their predecessor are answered with "rejected: congestion"; refused batches (bad signature) with "not supported".
+- **MQTT-SN endpoint (`mqttsn.rs`).** With `--mqttsn-listen` the store speaks MQTT-SN v1.2 itself (CONNECT, REGISTER, PUBLISH QoS 1, PINGREQ, DISCONNECT) for the topic `edge/<gateway id>/batches`, and sends PUBACK only once a batch is durably applied. Batches that arrive before their predecessor are answered with "rejected: congestion"; refused batches (bad signature) with "not supported". With `--mqttsn-dtls-listen` the same protocol runs inside DTLS 1.2, one task per session; only a ClientHello creates a session.
+- **Sign-in (`auth.rs`).** With `--auth`, users (Argon2id), API tokens (SHA-256) and roles from a TOML file that is re-read on change; HMAC-signed session cookies keyed from `<data>/auth.key`.
 
 ### HTTP and WebSocket API
 
@@ -358,8 +375,11 @@ Source: `crates/edge-store/src/`.
 | `GET /api/notify`, `POST /api/notify/test` | Notification sinks and their counters; send a test notification |
 | `GET /api/ota` | Published over-the-air bundles and the latest report of every gateway |
 | `GET /api/ota/{gw}/manifest`, `GET /api/ota/files/{version}/{file}`, `POST /api/ota/{gw}/status` | Used by agents: the newest signed bundle, its files, and the signed status report |
+| `GET /login`, `POST /login`, `POST /logout`, `GET /api/me` | Sign-in form, sign-in and sign-out, the signed-in user and role (with `--auth`) |
 | `GET /metrics` | Prometheus metrics |
 | `GET /` | Web UI |
+
+With `--auth`, every route except agent ingest, the agent side of over-the-air updates and the sign-in itself needs a session cookie or `Authorization: Bearer <token>`; without credentials the API answers 401 and the UI redirects to `/login`.
 
 Request parameters, response fields and examples for every route are in the [HTTP API reference](docs/book/src/api.md).
 
@@ -390,10 +410,13 @@ Fixed limits need someone to know the limits. The `anomaly` section of the rules
 | Signal value | Running mean and standard deviation of every decoded numeric signal (an exact mean for the first `signal_memory` samples, then an exponentially weighted one) | A value more than `signal_z` (6) standard deviations from the mean, once the signal has been watched for `signal_warmup` samples and `signal_warmup_ns` (10 s) | `SignalAnomaly` |
 | CAN frame rate | Frames per CAN id per `rate_window_ns` (1 s) bucket | More than `can_rate_factor` (2) times the usual count in a bucket (flooding, frame injection) or less than the usual count divided by it (an id going quiet), for ids that usually send at least `can_min_frames` (50) per bucket | `CanRate` |
 | Drop rate | Kernel drops per interface per bucket, counting quiet buckets as zero | More than the usual count plus `drop_z` (6) standard deviations, and at least `drop_min` (20) | `DropSpike` |
+| Correlated signals | For every message with three or more numeric signals of the same unit (the four wheel speeds), each signal's usual distance from the median of the others | A distance more than `correlation_z` (6) standard deviations from usual (floor: 0.4% of the DBC range) | `CorrelationBreak` |
+
+A stuck sensor keeps reporting a plausible value, inside its range and its usual spread, so neither a fixed limit nor the per-signal baseline sees it; only its relation to its peers changes. The groups come from the DBC alone (same message, same unit), the median keeps one broken sensor from dragging its peers' reference along, and a constant offset (a slightly smaller tyre) is learned rather than flagged. The alert reads `Signals disagree: WheelSpeeds.RR = 34.0, its peers (FL, FR, RL) say 40.1 +- 1.00 (6.0 sigma)`.
 
 Details that keep false alarms down: signals with `VAL_` descriptions (gears, modes) and multiplexer selectors are not judged; a lower bound on the standard deviation (`min_std_fraction`, 1% of the DBC range) keeps a nearly constant signal from alerting on a tiny step; anomalous samples and buckets are not learned, so a fault does not become the new normal; partial buckets (start of an epoch, first appearance of an id) are not learned; time-based state is reset at an epoch change.
 
-The simulator's scripted incident exercises all of them. In `tests/replay.rs` (30 s at 10,000 events/s), the coolant temperature, normally 85 degC plus or minus 1, is flagged at about 95 degC, about 1.5 s before the fixed DBC limit of 110 degC fires; spoofed `EngineData` frames are flagged both as flooding (the spoofer adds 10,000 frames a second to the usual 4,000) and by their 7,900 rpm value; the wheel-speed id going silent is flagged at the end of its first silent second; a 400-drop burst is flagged within milliseconds. The test also checks that nothing else is flagged and that each episode raises exactly one alert.
+The simulator's scripted incident exercises all of them. In `tests/replay.rs` (30 s at 10,000 events/s), the coolant temperature, normally 85 degC plus or minus 1, is flagged at about 95 degC, about 1.5 s before the fixed DBC limit of 110 degC fires; spoofed `EngineData` frames are flagged both as flooding (the spoofer adds 10,000 frames a second to the usual 4,000) and by their 7,900 rpm value; the wheel-speed id going silent is flagged at the end of its first silent second; a 400-drop burst is flagged within milliseconds; and when the rear-right wheel sensor sticks while the vehicle speed keeps sweeping between 30 and 50 km/h, only the correlation detector notices, within a second, and only for that wheel. The test also checks that nothing else is flagged and that each episode raises exactly one alert.
 
 On the timeline the alerts sit in five lanes (security, signals, CAN bus, drops, data loss); fixed-rule alerts are drawn as bars and learned-baseline anomalies as diamonds.
 
@@ -415,7 +438,9 @@ With `--retain-bytes 20G` (a per-gateway budget covering log, snapshots, alert i
 
 ## Alert notifications
 
-`edge-store --alerts alerts.toml` sends every alert the production rules raise on live data to Slack (incoming webhook), any HTTP endpoint (JSON, signed with HMAC-SHA256 in `X-Edge-Twin-Signature` when a secret is set) or email over SMTP (STARTTLS or TLS). Each notification has a plain-text description, the root-cause hint ("Probably began 2.2 s earlier at event #3,033,739: EngineData.CoolantTemp first moved away from its usual values.") and a link into the twin. Sinks can filter by alert tag and gateway, have their own queue, rate limit and retries, and repeats of the same alert within `repeat_after_secs` are folded into the next notification. Secrets can come from the environment (`${SLACK_WEBHOOK_URL}`). Alerts re-raised while the store replays its log after a restart are not sent again.
+`edge-store --alerts alerts.toml` sends every alert the production rules raise on live data to Slack (incoming webhook), any HTTP endpoint (JSON, signed with HMAC-SHA256 in `X-Edge-Twin-Signature` when a secret is set) or email over SMTP (STARTTLS or TLS). Each notification has a plain-text description, the root-cause hint ("Probably began 2.2 s earlier at event #3,033,739: EngineData.CoolantTemp first moved away from its usual values.") and a link into the twin. Sinks can filter by alert tag and gateway and have their own rate limit, and repeats of the same alert within `repeat_after_secs` are folded into the next notification. Secrets can come from the environment (`${SLACK_WEBHOOK_URL}`). Alerts re-raised while the store replays its log after a restart are not sent again.
+
+Notifications a sink cannot take wait in a per-sink outbox on disk (`<data>/outbox/<sink>/`, one file each) and are retried oldest first with a growing delay (from `retry_delay_ms` up to `max_retry_delay_secs`), so a Slack outage or a restart of the store loses nothing; they are given up only after `keep_undelivered_hours` (24) or beyond `max_queued` (10,000) per sink. `/api/notify` and `/metrics` show how many wait and for how long.
 
 ```toml
 public_url = "https://twin.example.com"
@@ -479,7 +504,8 @@ Clicking a card opens that gateway's twin. The event counts, losses, alert total
 | `edge_gateway_disk_bytes{gateway}`, `edge_gateway_disk_budget_bytes{gateway}` | Bytes on disk and the per-gateway budget |
 | `edge_gateway_first_retained_index{gateway}`, `edge_gateway_retention_dropped_events_total{gateway}` | Retention: first stored index, events removed |
 | `edge_gateway_packed_saved_bytes_total{gateway}` | Bytes saved by LZ4 packing |
-| `edge_store_notifications_total{sink,kind,result}` | Notifications sent, failed, rate limited or dropped per sink |
+| `edge_store_notifications_total{sink,kind,result}` | Notifications sent, given up, rate limited or dropped per sink |
+| `edge_store_notifications_pending{sink,kind}`, `edge_store_notifications_oldest_pending_seconds{sink,kind}` | Notifications waiting in a sink's outbox, and the age of the oldest |
 
 A useful first alert is `time() - edge_gateway_last_event_timestamp_seconds > 60` (a gateway stopped reporting), and `increase(edge_gateway_kernel_lost_events[5m]) > 0` (the ring buffer is too small for the load). The [Prometheus page](docs/book/src/prometheus.md) of the documentation lists every metric with a set of alert rules.
 
@@ -549,6 +575,14 @@ All screenshots were taken from this code: the simulated gateways `00c0ffee00000
 
 ![Kernel test in CI](docs/screenshots/08-kernel-ci-can-capture.png)
 
+**A sensor that stops agreeing with its peers.** The rear-right wheel speed sensor sticks while the vehicle keeps changing speed. Its value is still plausible, so only the correlation detector flags it ("Signals disagree"), and the root-cause hint places the start 647 ms earlier, where it first drifted from the other three wheels. The gateway streams over MQTT-SN inside DTLS.
+
+![Stuck wheel sensor caught by the correlation detector](docs/screenshots/15-stuck-wheel-correlation.png)
+
+**Sign-in.** With `--auth`, the UI and the API need a user or an API token; the signed-in user and role show in the header with a sign-out button.
+
+![Sign-in page](docs/screenshots/14-sign-in.png)
+
 ## Validation and benchmarks
 
 | Metric | Target | Measured here | How |
@@ -586,20 +620,19 @@ All screenshots were taken from this code: the simulated gateways `00c0ffee00000
 
 - Run on real CAN hardware (a CM4 with an MCP2518FD, an i.MX8M Plus with FlexCAN) and run `scripts/bench-overhead.sh` there; measure LTE latency with the MQTT-SN uplink.
 - Build a Yocto and a Buildroot image with the provided layer and external tree.
-- The learned detectors are univariate (one signal, one id, one interface at a time); correlations between signals are not modelled.
-- MQTT-SN traffic is signed but not encrypted (DTLS is not implemented). Use `wss://` where confidentiality matters.
-- The read API and the UI have no authentication of their own.
+- Correlations are learned only between signals of the same message and unit; relations across messages (wheel speed against engine speed and gear) are not modelled.
+- MQTT-SN over DTLS uses a pre-shared-key suite without forward secrecy (the one webrtc-dtls offers); `wss://` has forward secrecy.
+- Sign-in has users, API tokens and two roles; there is no single sign-on (OIDC) and no per-gateway access control yet.
 - The store holds a gateway's lock during a seek and runs on one machine; very large fleets would want sharding across stores.
 - Retention removes whole segments, so disk use moves in steps of one packed segment; a budget should be several segments large.
 - Root-cause hints link alerts by subject and timing, not by a causal model of the vehicle; unrelated alerts that began shortly before are listed as context, not ruled out.
-- Notifications have no persistent outbox: alerts raised while a sink is down for longer than the three retries are counted as failed.
 - The over-the-air probe switch has been tested on x86_64 kernels in CI, not yet on an arm64 board.
 - The probe object is built per architecture because `pt_regs` layout and syscall numbers differ.
 
 ## Development
 
 ```sh
-cargo test --workspace                     # 71 tests; one reads /sys/kernel/btf/vmlinux if present
+cargo test --workspace                     # 87 tests; one reads /sys/kernel/btf/vmlinux if present
 cargo clippy --workspace --all-targets
 scripts/build-probes.sh                    # needs nightly + rust-src + bpf-linker
 cargo build --release && sudo scripts/kernel-test.sh   # loads the probes; needs vcan and can-utils
