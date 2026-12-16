@@ -19,6 +19,8 @@ A wheel speed sensor that sticks, or a cell sensor that freezes, keeps reporting
 Signals disagree: WheelSpeeds.RR = 34.0, its peers (FL, FR, RL) say 40.1 +- 1.00 (6.0 sigma)
 ```
 
+![A stuck rear-right wheel sensor caught by the correlation detector, with its root-cause hint](screenshots/15-stuck-wheel-correlation.png)
+
 A flagged signal is re-armed only after it has agreed with its peers for `correlation_rearm_ns` (30 s): a stuck sensor matches the others whenever the real value passes the stuck one, and that is not a recovery. Its root-cause onset is the first frame where the distance passed `onset_z` (2) standard deviations, and its subject is `<signal> vs peers`, so it can be filtered, folded and explained like any other alert. Groups are formed per message and unit, from the DBC alone: no configuration is needed, and messages whose signals have different units (rpm, degC, %) are not grouped.
 
 The simulator's scripted incident exercises all of them. In `tests/replay.rs` (30 s at 10,000 events/s), the coolant temperature, normally 85 degC plus or minus 1, is flagged at about 95 degC, about 1.5 s before the fixed DBC limit of 110 degC fires; spoofed `EngineData` frames are flagged both as flooding (the spoofer adds 10,000 frames a second to the usual 4,000) and by their 7,900 rpm value; the wheel-speed id going silent is flagged at the end of its first silent second; a 400-drop burst is flagged within milliseconds; and when the rear-right wheel sensor sticks while the vehicle speed keeps sweeping between 30 and 50 km/h, only the correlation detector notices, within a second, and only for that wheel. The test also checks that nothing else is flagged and that each episode raises exactly one alert.

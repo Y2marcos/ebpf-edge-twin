@@ -60,6 +60,8 @@ edge-store --data /var/lib/edge-store --auth /etc/edge-store/auth.toml \
     --tls-cert /etc/edge-store/cert.pem --tls-key /etc/edge-store/key.pem ...
 ```
 
+![Sign-in page](screenshots/14-sign-in.png)
+
 - **Users** sign in on `/login` with a name and password. Passwords are stored as Argon2id hashes (PHC strings, made by `edge-auth`). A successful sign-in sets an `edge_session` cookie: `HttpOnly`, `SameSite=Strict`, `Secure` when the store serves TLS (or with `--secure-cookie` behind an HTTPS proxy), valid for `session_hours` (12 by default). The cookie carries the user, the role and an expiry, signed with HMAC-SHA256 under a key kept in `<data>/auth.key` (created on first start, mode 0600). Sign-out (`POST /logout`) clears it; deleting `auth.key` signs everyone out.
 - **API tokens** are for scripts, Prometheus and Grafana: `Authorization: Bearer et_...`. The file keeps only their SHA-256, so a leaked file does not leak tokens.
 - **Roles**: `viewer` reads everything (the UI, the read API, `/metrics`) and may run counterfactual replays, which change nothing. `operator` may also call endpoints with side effects, such as `POST /api/notify/test`. Any other `POST` from a viewer is refused with 403.
