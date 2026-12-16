@@ -23,7 +23,10 @@ scrape_configs:
 | `edge_store_out_of_order_batches_total` | counter | Batches held until their predecessor arrived |
 | `edge_store_ingest_bytes_total` | counter | Bytes received from agents |
 | `edge_store_sync_latency_seconds{quantile}` | gauge | Agent send to store apply latency over the last 8,192 batches (`0.5`, `0.99`, `1`) |
-| `edge_store_notifications_total{sink, kind, result}` | counter | Alert notifications by sink and result (`sent`, `failed`, `rate_limited`, `queue_full`) |
+| `edge_store_notifications_total{sink, kind, result}` | counter | Alert notifications by sink and result (`sent`, `failed` meaning given up, `rate_limited`, `queue_full`) |
+| `edge_store_notifications_pending{sink, kind}` | gauge | Notifications waiting in the sink's outbox |
+| `edge_store_notifications_oldest_pending_seconds{sink, kind}` | gauge | Age of the oldest waiting notification (0 if none) |
+| `edge_store_notification_retries_total{sink, kind}` | counter | Failed delivery attempts (the notification is tried again) |
 | `edge_store_notifications_folded_total` | counter | Repeats of an alert folded into its next notification |
 
 ## Per gateway
@@ -61,7 +64,9 @@ groups:
         expr: increase(edge_gateway_shed_events[5m]) > 0
       - alert: StoreRejectingBatches
         expr: increase(edge_store_rejected_batches_total[5m]) > 0
-      - alert: NotificationsFailing
+      - alert: NotificationsBacklog
+        expr: edge_store_notifications_oldest_pending_seconds > 900
+      - alert: NotificationsGivenUp
         expr: increase(edge_store_notifications_total{result="failed"}[15m]) > 0
 ```
 

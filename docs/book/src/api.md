@@ -202,9 +202,13 @@ Replays events `[from, to)` under the production rules and under `rules`, starti
 
 ```json
 {"sinks": [{"name": "demo-webhook", "kind": "webhook", "sent": 22, "failed": 0,
-            "rate_limited": 0, "queue_full": 0, "last_error": null}],
+            "retries": 4, "rate_limited": 0, "queue_full": 0,
+            "pending": 3, "oldest_pending_secs": 41,
+            "last_error": "HTTP 503 from alert-sink: Service Unavailable"}],
  "folded": 0, "dropped": 0}
 ```
+
+`pending` notifications wait in the sink's outbox and are retried; `failed` counts those given up (see [When a sink is down](alerting.md#when-a-sink-is-down)).
 
 `404` when the store runs without `--alerts`.
 

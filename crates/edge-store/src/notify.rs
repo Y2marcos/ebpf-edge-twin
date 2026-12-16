@@ -7,6 +7,13 @@
 //! Each sink has its own queue, rate limit and retry loop, so a slow mail
 //! server never delays Slack.
 //!
+//! Notifications wait in a per-sink outbox until they are delivered: one
+//! JSON file each under `<data>/outbox/<sink>/`, retried oldest first with a
+//! growing delay, so an outage of Slack or the mail relay, or a restart of the
+//! store, loses nothing. Entries older than `keep_undelivered_hours` are given
+//! up. Delivery is at least once: a crash between a successful send and the
+//! removal of its file sends it again after the restart.
+//!
 //! Configured with `edge-store --alerts alerts.toml`:
 //!
 //! ```toml
@@ -37,7 +44,8 @@
 use anyhow::{anyhow, bail, Context};
 use edge_twin::Alert;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,10 +63,24 @@ pub struct AlertsConfig {
     pub repeat_after_secs: u64,
     #[serde(default, rename = "sink")]
     pub sinks: Vec<SinkConfig>,
+    /// Undelivered notifications are retried for this long, then given up.
+    #[serde(default = "default_keep_hours")]
+    pub keep_undelivered_hours: u64,
+    /// Most notifications waiting per sink; beyond it the oldest is given up.
+    #[serde(default = "default_max_queued")]
+    pub max_queued: usize,
 }
 
 fn default_repeat() -> u64 {
     300
+}
+
+fn default_keep_hours() -> u64 {
+    24
+}
+
+fn default_max_queued() -> usize {
+    10_000
 }
 
 fn default_rate() -> u32 {
@@ -83,14 +105,20 @@ pub struct SinkConfig {
     /// Notifications beyond this rate are dropped (and counted).
     #[serde(default = "default_rate")]
     pub max_per_minute: u32,
-    /// First retry delay; a failed delivery is tried 3 times, waiting this
-    /// long and then 4x longer.
+    /// First retry delay; it grows fourfold after each failure, up to
+    /// `max_retry_delay_secs`, and starts over after a success.
     #[serde(default = "default_retry_ms")]
     pub retry_delay_ms: u64,
+    #[serde(default = "default_max_retry_secs")]
+    pub max_retry_delay_secs: u64,
 }
 
 fn default_retry_ms() -> u64 {
     2_000
+}
+
+fn default_max_retry_secs() -> u64 {
+    300
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -149,6 +177,15 @@ pub fn expand_env(s: &str) -> anyhow::Result<String> {
 impl AlertsConfig {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut cfg: AlertsConfig = toml::from_str(text)?;
+        if cfg.keep_undelivered_hours == 0 || cfg.max_queued == 0 {
+            bail!("keep_undelivered_hours and max_queued must be at least 1");
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for (i, s) in cfg.sinks.iter().enumerate() {
+            if !names.insert(sink_name(s, i)) {
+                bail!("two sinks are named '{}': each needs its own name (it also names its outbox)", sink_name(s, i));
+            }
+        }
         for (i, s) in cfg.sinks.iter_mut().enumerate() {
             let what = || format!("sink {} ({})", i + 1, s.name.clone().unwrap_or_default());
             match &mut s.kind {
@@ -191,7 +228,7 @@ impl AlertsConfig {
 }
 
 /// Where an alert's story began (the root-cause hint).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RootCause {
     /// Log index of the first event of the episode.
     pub index: u64,
@@ -207,7 +244,7 @@ pub struct RootCause {
 }
 
 /// One alert, ready to send.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Notification {
     pub gateway: String,
     pub tag: String,
@@ -223,7 +260,7 @@ pub struct Notification {
     /// Repeats of this alert folded into this notification.
     pub repeats: u64,
     /// True for `POST /api/notify/test`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test: bool,
 }
 
@@ -352,9 +389,17 @@ fn fmt_lead(ms: f64) -> String {
 #[derive(Default)]
 pub struct SinkStats {
     pub sent: AtomicU64,
+    /// Given up: older than `keep_undelivered_hours`, pushed out of a full
+    /// outbox, or a test notification that failed three times.
     pub failed: AtomicU64,
+    /// Failed delivery attempts (each is retried).
+    pub retries: AtomicU64,
     pub rate_limited: AtomicU64,
     pub queue_full: AtomicU64,
+    /// Waiting in the outbox.
+    pub pending: AtomicU64,
+    /// When the oldest waiting notification was queued (unix ms, 0 if none).
+    pub oldest_pending_ms: AtomicU64,
     pub last_error: Mutex<Option<String>>,
 }
 
@@ -364,8 +409,12 @@ pub struct SinkStatus {
     pub kind: &'static str,
     pub sent: u64,
     pub failed: u64,
+    pub retries: u64,
     pub rate_limited: u64,
     pub queue_full: u64,
+    pub pending: u64,
+    /// Age of the oldest waiting notification.
+    pub oldest_pending_secs: Option<u64>,
     pub last_error: Option<String>,
 }
 
@@ -392,29 +441,60 @@ pub struct Notifier {
     folded: Arc<AtomicU64>,
     dropped: AtomicU64,
     pub public_url: Option<String>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn kind_name(k: &SinkKind) -> &'static str {
+    match k {
+        SinkKind::Slack { .. } => "slack",
+        SinkKind::Webhook { .. } => "webhook",
+        SinkKind::Email { .. } => "email",
+    }
+}
+
+fn sink_name(s: &SinkConfig, i: usize) -> String {
+    s.name.clone().unwrap_or_else(|| format!("{}-{}", kind_name(&s.kind), i + 1))
 }
 
 impl Notifier {
     /// Start the dispatcher and one worker per sink (needs a tokio runtime).
-    pub fn start(cfg: AlertsConfig) -> Self {
+    /// With `outbox`, undelivered notifications are kept in
+    /// `<outbox>/<sink name>/` and survive restarts; without it they wait in
+    /// memory only.
+    pub fn start(cfg: AlertsConfig, outbox: Option<&Path>) -> anyhow::Result<Self> {
         let mut sinks = Vec::new();
+        let mut tasks = Vec::new();
+        let keep = Duration::from_secs(cfg.keep_undelivered_hours * 3600);
         for (i, s) in cfg.sinks.iter().enumerate() {
-            let kind = match s.kind {
-                SinkKind::Slack { .. } => "slack",
-                SinkKind::Webhook { .. } => "webhook",
-                SinkKind::Email { .. } => "email",
-            };
-            let name = s.name.clone().unwrap_or_else(|| format!("{kind}-{}", i + 1));
+            let kind = kind_name(&s.kind);
+            let name = sink_name(s, i);
+            let dir = outbox.map(|o| o.join(file_safe(&name)));
+            let ob = Outbox::open(dir.clone()).with_context(|| format!("opening the outbox of sink {name}"))?;
+            if !ob.q.is_empty() {
+                tracing::info!(sink = name, pending = ob.q.len(), "undelivered notifications from before the restart");
+            }
             let (tx, rx) = mpsc::channel(256);
             let stats = Arc::new(SinkStats::default());
-            tokio::spawn(sink_worker(name.clone(), s.clone(), rx, stats.clone()));
+            let w = Worker { name: name.clone(), cfg: s.clone(), stats: stats.clone(), outbox: ob, keep, max_queued: cfg.max_queued };
+            tasks.push(tokio::spawn(w.run(rx)));
             sinks.push(SinkHandle { name, kind, cfg: s.clone(), tx, stats });
         }
         let sinks = Arc::new(sinks);
         let (tx, rx) = mpsc::channel(4096);
         let folded = Arc::new(AtomicU64::new(0));
-        tokio::spawn(fan_out(rx, sinks.clone(), Duration::from_secs(cfg.repeat_after_secs), folded.clone()));
-        Notifier { tx, sinks, folded, dropped: AtomicU64::new(0), public_url: cfg.public_url }
+        tasks.push(tokio::spawn(fan_out(rx, sinks.clone(), Duration::from_secs(cfg.repeat_after_secs), folded.clone())));
+        Ok(Notifier { tx, sinks, folded, dropped: AtomicU64::new(0), public_url: cfg.public_url, tasks })
+    }
+
+    /// Stop the workers after the notification in hand (tests, shutdown).
+    /// Whatever is still undelivered stays in the outbox for the next start.
+    pub async fn close(self) {
+        let Notifier { tx, sinks, tasks, .. } = self;
+        drop(tx);
+        drop(sinks);
+        for t in tasks {
+            let _ = t.await;
+        }
     }
 
     /// Queue a notification; never blocks ingest.
@@ -434,8 +514,14 @@ impl Notifier {
                     kind: s.kind,
                     sent: s.stats.sent.load(Ordering::Relaxed),
                     failed: s.stats.failed.load(Ordering::Relaxed),
+                    retries: s.stats.retries.load(Ordering::Relaxed),
                     rate_limited: s.stats.rate_limited.load(Ordering::Relaxed),
                     queue_full: s.stats.queue_full.load(Ordering::Relaxed),
+                    pending: s.stats.pending.load(Ordering::Relaxed),
+                    oldest_pending_secs: match s.stats.oldest_pending_ms.load(Ordering::Relaxed) {
+                        0 => None,
+                        t => Some(unix_ms().saturating_sub(t) / 1000),
+                    },
                     last_error: s.stats.last_error.lock().unwrap().clone(),
                 })
                 .collect(),
@@ -491,41 +577,211 @@ async fn fan_out(
     }
 }
 
-async fn sink_worker(name: String, cfg: SinkConfig, mut rx: mpsc::Receiver<Notification>, stats: Arc<SinkStats>) {
-    // Token bucket: max_per_minute tokens, refilled continuously.
-    let cap = cfg.max_per_minute.max(1) as f64;
-    let mut tokens = cap;
-    let mut refilled = Instant::now();
-    while let Some(n) = rx.recv().await {
-        let now = Instant::now();
-        tokens = (tokens + now.duration_since(refilled).as_secs_f64() * cap / 60.0).min(cap);
-        refilled = now;
-        if tokens < 1.0 && !n.test {
-            if stats.rate_limited.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::warn!(sink = name, "notification rate limit reached; dropping until it recovers");
-            }
-            continue;
-        }
-        tokens -= 1.0;
-        let mut delay = Duration::from_millis(cfg.retry_delay_ms);
-        let mut attempt = 1;
-        loop {
-            match deliver(&cfg.kind, &n).await {
-                Ok(()) => {
-                    stats.sent.fetch_add(1, Ordering::Relaxed);
-                    break;
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// A sink name as a directory name.
+fn file_safe(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect()
+}
+
+/// One waiting notification, as stored in its outbox file.
+#[derive(Serialize, Deserialize)]
+struct Queued {
+    queued_unix_ms: u64,
+    notification: Notification,
+}
+
+/// A sink's undelivered notifications, oldest first, mirrored to one file
+/// each (`<seq>.json`, written to a temporary name, synced and renamed).
+struct Outbox {
+    dir: Option<PathBuf>,
+    q: VecDeque<(u64, Queued)>,
+    next_seq: u64,
+}
+
+impl Outbox {
+    fn open(dir: Option<PathBuf>) -> anyhow::Result<Self> {
+        let mut q = Vec::new();
+        if let Some(d) = &dir {
+            std::fs::create_dir_all(d)?;
+            for e in std::fs::read_dir(d)? {
+                let path = e?.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
                 }
-                Err(e) if attempt < 3 => {
-                    tracing::warn!(sink = name, attempt, "notification failed, retrying: {e:#}");
-                    tokio::time::sleep(delay).await;
-                    delay *= 4;
-                    attempt += 1;
+                let Some(seq) = name.strip_suffix(".json").and_then(|n| n.parse::<u64>().ok()) else { continue };
+                match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Queued>(&b)?)) {
+                    Ok(item) => q.push((seq, item)),
+                    Err(e) => {
+                        tracing::error!(file = %path.display(), "unreadable outbox entry, set aside as .bad: {e:#}");
+                        let _ = std::fs::rename(&path, path.with_extension("bad"));
+                    }
+                }
+            }
+        }
+        q.sort_by_key(|(seq, _)| *seq);
+        let next_seq = q.last().map_or(1, |(seq, _)| seq + 1);
+        Ok(Outbox { dir, q: q.into(), next_seq })
+    }
+
+    async fn push(&mut self, item: Queued) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let Some(d) = &self.dir {
+            let path = d.join(format!("{seq:020}.json"));
+            let res = match serde_json::to_vec(&item) {
+                Ok(body) => tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    use std::io::Write;
+                    let tmp = path.with_extension("tmp");
+                    let mut f = std::fs::File::create(&tmp)?;
+                    f.write_all(&body)?;
+                    f.sync_all()?;
+                    std::fs::rename(&tmp, &path)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| Ok(r?)),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = res {
+                tracing::error!(dir = %d.display(), "could not save a notification to the outbox (kept in memory): {e:#}");
+            }
+        }
+        self.q.push_back((seq, item));
+    }
+
+    fn pop_front(&mut self) -> Option<Queued> {
+        let (seq, item) = self.q.pop_front()?;
+        if let Some(d) = &self.dir {
+            let path = d.join(format!("{seq:020}.json"));
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::error!(file = %path.display(), "could not remove a delivered notification: {e}");
+                }
+            }
+        }
+        Some(item)
+    }
+}
+
+/// One sink: rate limit, outbox, delivery with backoff.
+struct Worker {
+    name: String,
+    cfg: SinkConfig,
+    stats: Arc<SinkStats>,
+    outbox: Outbox,
+    keep: Duration,
+    max_queued: usize,
+}
+
+impl Worker {
+    fn publish(&self) {
+        self.stats.pending.store(self.outbox.q.len() as u64, Ordering::Relaxed);
+        self.stats.oldest_pending_ms.store(self.outbox.q.front().map_or(0, |(_, q)| q.queued_unix_ms), Ordering::Relaxed);
+    }
+
+    fn give_up(&mut self, why: &str) {
+        if let Some(item) = self.outbox.pop_front() {
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(sink = self.name, alert = item.notification.title, "notification given up: {why}");
+        }
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Notification>) {
+        // Token bucket: max_per_minute tokens, refilled continuously.
+        let cap = self.cfg.max_per_minute.max(1) as f64;
+        let mut tokens = cap;
+        let mut refilled = Instant::now();
+        let base = Duration::from_millis(self.cfg.retry_delay_ms.max(1));
+        let max_delay = Duration::from_secs(self.cfg.max_retry_delay_secs.max(1)).max(base);
+        let mut delay = base;
+        let mut next_try = tokio::time::Instant::now();
+        let mut failures = 0u32;
+        loop {
+            let keep_ms = self.keep.as_millis() as u64;
+            while self.outbox.q.front().is_some_and(|(_, q)| unix_ms().saturating_sub(q.queued_unix_ms) > keep_ms) {
+                self.give_up("not delivered within keep_undelivered_hours");
+            }
+            self.publish();
+            let waiting = !self.outbox.q.is_empty();
+            tokio::select! {
+                m = rx.recv() => {
+                    let Some(n) = m else {
+                        // Shutting down: what is left stays in the outbox.
+                        return;
+                    };
+                    let now = Instant::now();
+                    tokens = (tokens + now.duration_since(refilled).as_secs_f64() * cap / 60.0).min(cap);
+                    refilled = now;
+                    if tokens < 1.0 && !n.test {
+                        if self.stats.rate_limited.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::warn!(sink = self.name, "notification rate limit reached; dropping until it recovers");
+                        }
+                        continue;
+                    }
+                    tokens -= 1.0;
+                    if n.test {
+                        // Tests report now whether the sink works; they are
+                        // not kept for later.
+                        self.send_test(&n).await;
+                        continue;
+                    }
+                    if self.outbox.q.len() >= self.max_queued {
+                        self.give_up("the outbox is full (max_queued)");
+                    }
+                    self.outbox.push(Queued { queued_unix_ms: unix_ms(), notification: n }).await;
+                }
+                _ = tokio::time::sleep_until(next_try), if waiting => {
+                    let n = &self.outbox.q.front().expect("waiting").1.notification;
+                    match deliver(&self.cfg.kind, n).await {
+                        Ok(()) => {
+                            if failures > 0 {
+                                tracing::info!(sink = self.name, failures, "notification delivered after retries");
+                            }
+                            self.outbox.pop_front();
+                            self.stats.sent.fetch_add(1, Ordering::Relaxed);
+                            failures = 0;
+                            delay = base;
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            self.stats.retries.fetch_add(1, Ordering::Relaxed);
+                            *self.stats.last_error.lock().unwrap() = Some(format!("{e:#}"));
+                            if failures <= 3 || failures.is_power_of_two() {
+                                tracing::warn!(sink = self.name, failures, pending = self.outbox.q.len(), retry_in = ?delay, "notification failed: {e:#}");
+                            }
+                            next_try = tokio::time::Instant::now() + delay;
+                            delay = (delay * 4).min(max_delay);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A test notification: three attempts, then counted as failed.
+    async fn send_test(&self, n: &Notification) {
+        let mut delay = Duration::from_millis(self.cfg.retry_delay_ms);
+        for attempt in 1..=3 {
+            match deliver(&self.cfg.kind, n).await {
+                Ok(()) => {
+                    self.stats.sent.fetch_add(1, Ordering::Relaxed);
+                    return;
                 }
                 Err(e) => {
-                    tracing::error!(sink = name, "notification failed: {e:#}");
-                    stats.failed.fetch_add(1, Ordering::Relaxed);
-                    *stats.last_error.lock().unwrap() = Some(format!("{e:#}"));
-                    break;
+                    *self.stats.last_error.lock().unwrap() = Some(format!("{e:#}"));
+                    if attempt == 3 {
+                        tracing::error!(sink = self.name, "test notification failed: {e:#}");
+                        self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.stats.retries.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(delay).await;
+                        delay *= 4;
+                    }
                 }
             }
         }
@@ -709,6 +965,11 @@ mod tests {
 
     /// HTTP server that records request bodies and headers.
     async fn http_sink(status: u16) -> (String, mpsc::Receiver<(String, Vec<u8>)>) {
+        http_sink_switch(Arc::new(std::sync::atomic::AtomicU16::new(status))).await
+    }
+
+    /// The same, answering with whatever status `status` holds at the time.
+    async fn http_sink_switch(status: Arc<std::sync::atomic::AtomicU16>) -> (String, mpsc::Receiver<(String, Vec<u8>)>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let (tx, rx) = mpsc::channel(16);
@@ -716,6 +977,7 @@ mod tests {
             loop {
                 let (s, _) = l.accept().await.unwrap();
                 let tx = tx.clone();
+                let status = status.load(Ordering::Relaxed);
                 tokio::spawn(async move {
                     let mut r = BufReader::new(s);
                     let mut head = String::new();
@@ -822,7 +1084,7 @@ mod tests {
             "#
         );
         let cfg = AlertsConfig::parse(&text).unwrap();
-        let n = Notifier::start(cfg);
+        let n = Notifier::start(cfg, None).unwrap();
         let began = Onset { index: 900, timestamp_ns: 1_000_000_000 };
         let marks = vec![alert(1_000, 3_200_000_000, Some(began))];
         let note = Notification::new(0x2, &marks[0], &marks, 0, 1_700_000_000_000_000_000, n.public_url.as_deref());
@@ -864,25 +1126,145 @@ mod tests {
         assert!(slack_rx.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn failing_sink_retries_then_reports_the_error() {
-        let (url, mut rx) = http_sink(500).await;
-        let cfg = AlertsConfig::parse(&format!("[[sink]]\nkind = \"webhook\"\nurl = \"{url}\"\nretry_delay_ms = 10\n")).unwrap();
-        let n = Notifier::start(cfg);
-        let a = alert(5, 10, None);
-        n.notify(Notification::new(1, &a, std::slice::from_ref(&a), 0, 0, None));
-        for _ in 0..3 {
-            tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap();
-        }
-        for _ in 0..50 {
-            if n.status().sinks[0].failed == 1 {
-                break;
+    async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn webhook_cfg(url: &str) -> AlertsConfig {
+        AlertsConfig::parse(&format!(
+            "repeat_after_secs = 0\n[[sink]]\nname = \"ops hook\"\nkind = \"webhook\"\nurl = \"{url}\"\nretry_delay_ms = 20\nmax_retry_delay_secs = 1\n"
+        ))
+        .unwrap()
+    }
+
+    fn titled(index: u64) -> Notification {
+        let a = alert(index, index * 10, None);
+        Notification::new(1, &a, std::slice::from_ref(&a), 0, 0, None)
+    }
+
+    #[tokio::test]
+    async fn alerts_wait_for_a_sink_that_is_down_and_arrive_in_order() {
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+        let (url, mut rx) = http_sink_switch(status.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let n = Notifier::start(webhook_cfg(&url), Some(dir.path())).unwrap();
+        for i in 1..=3 {
+            n.notify(titled(i));
+        }
+        // The first is tried and retried; the others wait behind it, on disk.
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+        }
+        wait_for("three pending, three failures", || n.status().sinks[0].pending == 3 && n.status().sinks[0].retries >= 3).await;
+        let files = std::fs::read_dir(dir.path().join("ops_hook")).unwrap().count();
+        assert_eq!(files, 3, "one file per waiting notification");
         let s = &n.status().sinks[0];
-        assert_eq!((s.sent, s.failed), (0, 1));
+        assert_eq!((s.sent, s.failed), (0, 0), "nothing is given up while it is retried");
+        assert!(s.last_error.as_deref().unwrap().contains("HTTP 503"), "{:?}", s.last_error);
+        assert!(s.oldest_pending_secs.is_some());
+
+        // The sink comes back: everything arrives, oldest first.
+        status.store(200, Ordering::Relaxed);
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            let (_, body) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let i = v["alert"]["index"].as_u64().unwrap();
+            if got.last() != Some(&i) {
+                got.push(i);
+            }
+        }
+        assert_eq!(got, vec![1, 2, 3]);
+        wait_for("outbox drained", || n.status().sinks[0].pending == 0).await;
+        assert_eq!(n.status().sinks[0].sent, 3);
+        assert_eq!(std::fs::read_dir(dir.path().join("ops_hook")).unwrap().count(), 0);
+        n.close().await;
+    }
+
+    #[tokio::test]
+    async fn undelivered_alerts_survive_a_restart() {
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let (url, mut rx) = http_sink_switch(status.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let n = Notifier::start(webhook_cfg(&url), Some(dir.path())).unwrap();
+        n.notify(titled(7));
+        n.notify(titled(8));
+        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+        wait_for("two pending", || n.status().sinks[0].pending == 2).await;
+        n.close().await;
+        // A torn write from the crash is ignored, a corrupt entry set aside.
+        std::fs::write(dir.path().join("ops_hook/00000000000000000009.tmp"), b"{").unwrap();
+        std::fs::write(dir.path().join("ops_hook/00000000000000000010.json"), b"not json").unwrap();
+
+        // The store starts again and the sink is up: both are delivered
+        // without being raised again.
+        status.store(200, Ordering::Relaxed);
+        while rx.try_recv().is_ok() {}
+        let n = Notifier::start(webhook_cfg(&url), Some(dir.path())).unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            let (_, body) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let i = v["alert"]["index"].as_u64().unwrap();
+            if got.last() != Some(&i) {
+                got.push(i);
+            }
+        }
+        assert_eq!(got, vec![7, 8]);
+        wait_for("delivered", || n.status().sinks[0].sent == 2).await;
+        let left: Vec<String> =
+            std::fs::read_dir(dir.path().join("ops_hook")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, vec!["00000000000000000010.bad".to_string()]);
+        n.close().await;
+    }
+
+    #[tokio::test]
+    async fn old_or_excess_alerts_are_given_up() {
+        let (url, _rx) = http_sink(500).await;
+        let mut cfg = webhook_cfg(&url);
+        cfg.max_queued = 2;
+        let n = Notifier::start(cfg, None).unwrap();
+        for i in 1..=4 {
+            n.notify(titled(i));
+        }
+        wait_for("two given up", || n.status().sinks[0].failed == 2).await;
+        assert_eq!(n.status().sinks[0].pending, 2);
+        n.close().await;
+
+        // Entries older than keep_undelivered_hours are dropped on start.
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("ops_hook");
+        std::fs::create_dir_all(&d).unwrap();
+        let stale = Queued { queued_unix_ms: unix_ms() - 25 * 3600 * 1000, notification: titled(1) };
+        std::fs::write(d.join("00000000000000000001.json"), serde_json::to_vec(&stale).unwrap()).unwrap();
+        let n = Notifier::start(webhook_cfg(&url), Some(dir.path())).unwrap();
+        wait_for("stale entry given up", || n.status().sinks[0].failed == 1).await;
+        assert_eq!(n.status().sinks[0].pending, 0);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        n.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_notifications_report_failure_without_waiting() {
+        let (url, mut rx) = http_sink(500).await;
+        let dir = tempfile::tempdir().unwrap();
+        let n = Notifier::start(webhook_cfg(&url), Some(dir.path())).unwrap();
+        n.notify(Notification { test: true, ..titled(5) });
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+        }
+        wait_for("test failed", || n.status().sinks[0].failed == 1).await;
+        let s = &n.status().sinks[0];
+        assert_eq!((s.sent, s.pending), (0, 0));
         assert!(s.last_error.as_deref().unwrap().contains("HTTP 500"));
+        assert_eq!(std::fs::read_dir(dir.path().join("ops_hook")).unwrap().count(), 0, "tests are not kept");
+        n.close().await;
     }
 
     #[test]
@@ -895,5 +1277,8 @@ mod tests {
         assert!(AlertsConfig::parse("[[sink]]\nkind = \"slack\"\nurl = \"ftp://x\"\n").is_err());
         assert!(AlertsConfig::parse("[[sink]]\nkind = \"email\"\nsmtp = \"x\"\nfrom = \"a@b.c\"\nto = []\n").is_err());
         assert!(AlertsConfig::parse("[[sink]]\nkind = \"pager\"\n").is_err());
+        let twice = "[[sink]]\nname = \"a\"\nkind = \"slack\"\nurl = \"https://x\"\n[[sink]]\nname = \"a\"\nkind = \"slack\"\nurl = \"https://y\"\n";
+        assert!(AlertsConfig::parse(twice).unwrap_err().to_string().contains("two sinks are named 'a'"));
+        assert!(AlertsConfig::parse("keep_undelivered_hours = 0\n").is_err());
     }
 }

@@ -15,6 +15,13 @@ public_url = "https://twin.example.com"
 # within this many seconds is counted and mentioned in its next notification.
 repeat_after_secs = 300
 
+# Notifications a sink could not take yet wait in its outbox, one file each
+# under <data>/outbox/<sink name>/, and are retried oldest first, also after
+# a restart of the store. They are given up after this many hours, or when
+# a sink has more than max_queued waiting (the oldest goes first).
+keep_undelivered_hours = 24
+max_queued = 10000
+
 # Slack incoming webhook (https://api.slack.com/messaging/webhooks).
 [[sink]]
 name = "ops-slack"
@@ -25,6 +32,10 @@ url = "${SLACK_WEBHOOK_URL}"
 # can_rate, sequence_gap, kernel_loss.
 exclude_tags = ["syscall"]
 max_per_minute = 20
+# Retry delay after a failed delivery: starts here, grows fourfold per
+# failure up to max_retry_delay_secs, starts over after a success.
+retry_delay_ms = 2000
+max_retry_delay_secs = 300
 
 # Any HTTP endpoint: POST of the notification as JSON. With a secret, the
 # body's HMAC-SHA256 is sent as "X-Edge-Twin-Signature: sha256=<hex>".

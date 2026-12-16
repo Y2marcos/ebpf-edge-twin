@@ -668,6 +668,22 @@ async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
                 }
             }
             metric("edge_store_notifications_total", "counter", "Alert notifications by sink and result.", &rows);
+            let per_sink = |f: &dyn Fn(&crate::notify::SinkStatus) -> f64| -> Vec<(String, f64)> {
+                st.sinks.iter().map(|k| (format!("{{sink=\"{}\",kind=\"{}\"}}", k.name, k.kind), f(k))).collect()
+            };
+            metric(
+                "edge_store_notification_retries_total",
+                "counter",
+                "Failed delivery attempts; the notification stays in the outbox and is tried again.",
+                &per_sink(&|k| k.retries as f64),
+            );
+            metric("edge_store_notifications_pending", "gauge", "Notifications waiting in a sink's outbox.", &per_sink(&|k| k.pending as f64));
+            metric(
+                "edge_store_notifications_oldest_pending_seconds",
+                "gauge",
+                "Age of the oldest notification waiting in a sink's outbox (0 if none).",
+                &per_sink(&|k| k.oldest_pending_secs.unwrap_or(0) as f64),
+            );
             metric(
                 "edge_store_notifications_folded_total",
                 "counter",

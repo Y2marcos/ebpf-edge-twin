@@ -128,7 +128,8 @@ async fn main() -> anyhow::Result<()> {
         let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
         let cfg = edge_store::notify::AlertsConfig::parse(&text).with_context(|| format!("parsing {}", p.display()))?;
         tracing::info!(sinks = cfg.sinks.len(), "alert notifications enabled");
-        store = store.with_notifier(edge_store::notify::Notifier::start(cfg));
+        let outbox = args.data.join("outbox");
+        store = store.with_notifier(edge_store::notify::Notifier::start(cfg, Some(&outbox))?);
     }
     match &args.auth {
         Some(p) => {
