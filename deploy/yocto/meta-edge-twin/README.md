@@ -5,7 +5,7 @@ Yocto layer for the edge-twin gateway agent.
 | Recipe | What it does |
 |---|---|
 | `edge-agent-bin` | Installs the release tarball built by CI (agent binary, eBPF object for the machine's architecture, configuration, systemd unit). No Rust toolchain needed. Fill in the two checksums from the release's `SHA256SUMS`. |
-| `edge-agent` | Builds the agent from source with [meta-rust-bin](https://github.com/rust-embedded/meta-rust-bin) (Rust 1.98 or newer). The eBPF object still comes from the release tarball, because it needs nightly Rust and bpf-linker. |
+| `edge-agent` | Builds the agent from source with [meta-rust-bin](https://github.com/rust-embedded/meta-rust-bin) (Rust 1.98 or newer); the recipe is in `dynamic-layers/rust-bin-layer` and is only parsed when meta-rust-bin is in `bblayers.conf`. The eBPF object still comes from the release tarball, because it needs nightly Rust and bpf-linker. |
 | `linux-%.bbappend` | Adds `edge-bpf.cfg` (the options from `deploy/kernel/bpf.config`) to kernels that take configuration fragments. |
 
 ```
