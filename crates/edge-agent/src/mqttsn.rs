@@ -5,19 +5,26 @@
 //! batch is sent again. The store applies a batch only after the one it names
 //! as its predecessor, so loss and reordering on the network never reorder or
 //! duplicate the log.
+//!
+//! With `mqttsn+dtls://` the same datagrams travel inside DTLS 1.2: a PSK
+//! handshake (identity: the gateway id; key: derived from the uplink token)
+//! and AES-128-GCM records, so the link is encrypted as well as signed. A
+//! lost session (store restart, NAT rebinding) shows up as missing acks and
+//! leads to a new handshake.
 
 use crate::uplink::Uplink;
 use anyhow::{bail, Context};
-use edge_common::mqttsn::{msg_id_for, rc, Packet};
+use edge_common::mqttsn::{dtls_psk, msg_id_for, rc, Packet, DTLS_PSK_HINT};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
-pub async fn run(addr: String, u: Uplink) {
+pub async fn run(addr: String, dtls: bool, u: Uplink) {
     let mut backoff = Duration::from_millis(250);
     loop {
-        match session(&addr, &u).await {
+        match session(&addr, dtls, &u).await {
             Ok(()) => {}
             Err(e) => tracing::warn!("MQTT-SN uplink: {e:#}"),
         }
@@ -30,9 +37,67 @@ pub async fn run(addr: String, u: Uplink) {
     }
 }
 
+/// The datagram path: plain UDP or a DTLS session over it.
+enum Link {
+    Udp(UdpSocket),
+    Dtls(Box<webrtc_dtls::conn::DTLSConn>),
+}
+
+impl Link {
+    async fn send(&self, b: &[u8]) -> anyhow::Result<()> {
+        match self {
+            Link::Udp(s) => {
+                s.send(b).await?;
+            }
+            Link::Dtls(d) => {
+                d.write(b, None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> anyhow::Result<usize> {
+        Ok(match self {
+            Link::Udp(s) => s.recv(buf).await?,
+            Link::Dtls(d) => d.read(buf, None).await?,
+        })
+    }
+}
+
+/// DTLS handshake as `client_id` over a connected socket.
+async fn dtls_handshake(sock: UdpSocket, client_id: &str, token: &[u8]) -> anyhow::Result<webrtc_dtls::conn::DTLSConn> {
+    use webrtc_dtls::cipher_suite::CipherSuiteId;
+    use webrtc_dtls::config::{Config, ExtendedMasterSecretType};
+    // webrtc-dtls builds a (here unused) certificate verifier from rustls's
+    // process-wide provider; ring and aws-lc-rs are both compiled in.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+    let psk = dtls_psk(token);
+    let cfg = Config {
+        psk: Some(Arc::new(move |hint: &[u8]| -> Result<Vec<u8>, webrtc_dtls::Error> {
+            if hint != DTLS_PSK_HINT {
+                tracing::debug!(hint = %String::from_utf8_lossy(hint), "unexpected DTLS identity hint from the store");
+            }
+            Ok(psk.clone())
+        })),
+        psk_identity_hint: Some(client_id.as_bytes().to_vec()),
+        cipher_suites: vec![CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256],
+        extended_master_secret: ExtendedMasterSecretType::Require,
+        // Only used for certificates, which PSK sessions do not have.
+        server_name: "edge-store".into(),
+        ..Default::default()
+    };
+    let conn: Arc<dyn webrtc_util::Conn + Send + Sync> = Arc::new(sock);
+    match tokio::time::timeout(Duration::from_secs(30), webrtc_dtls::conn::DTLSConn::new(conn, cfg, true, None)).await {
+        Ok(r) => Ok(r.context("DTLS handshake failed (is this gateway in the store's tokens file, with the same token?)")?),
+        Err(_) => bail!("DTLS handshake timed out"),
+    }
+}
+
 /// Send `pkt` and wait for a reply that `want` accepts, retrying a few times.
 async fn request<T>(
-    sock: &UdpSocket,
+    sock: &Link,
     pkt: &Packet<'_>,
     retry: Duration,
     mut want: impl FnMut(&Packet<'_>) -> Option<T>,
@@ -62,12 +127,20 @@ struct InFlight {
     sent: Instant,
 }
 
-async fn session(addr: &str, u: &Uplink) -> anyhow::Result<()> {
+async fn session(addr: &str, dtls: bool, u: &Uplink) -> anyhow::Result<()> {
     let target = tokio::net::lookup_host(addr).await?.next().with_context(|| format!("cannot resolve {addr}"))?;
-    let sock = UdpSocket::bind(if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
-    sock.connect(target).await?;
+    let udp = UdpSocket::bind(if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    udp.connect(target).await?;
     let retry = Duration::from_millis(u.settings.mqttsn_retry_ms.max(50));
     let client_id = format!("{:016x}", u.gateway_id);
+    let sock = if dtls {
+        let token = u.token.as_deref().context("mqttsn+dtls:// needs an uplink token")?;
+        let d = dtls_handshake(udp, &client_id, token).await?;
+        tracing::info!(%target, "DTLS session established");
+        Link::Dtls(Box::new(d))
+    } else {
+        Link::Udp(udp)
+    };
 
     let connack = Packet::Connect { clean: true, duration_s: u.settings.mqttsn_keepalive_s, client_id: &client_id };
     let code = request(&sock, &connack, retry, |p| match p {

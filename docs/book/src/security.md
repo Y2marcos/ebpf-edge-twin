@@ -23,7 +23,31 @@ edge-store --data /var/lib/edge-store --tokens /etc/edge-store/tokens \
     --mqttsn-listen 0.0.0.0:1884
 ```
 
-MQTT-SN traffic is authenticated and tamper-proof through the signatures, but not encrypted. Use `wss://` where confidentiality matters.
+## MQTT-SN over DTLS
+
+Plain `mqttsn://` traffic is authenticated and tamper-proof through the batch signatures, but readable on the wire. `mqttsn+dtls://` runs the same MQTT-SN datagrams inside DTLS 1.2, so a lossy cellular link gets the same confidentiality as `wss://`:
+
+```toml
+# /etc/edge-agent/agent.toml
+store_url = "mqttsn+dtls://twin.example.internal:1885"
+
+[uplink]
+token_file = "/etc/edge-agent/token"
+```
+
+```sh
+edge-store --data /var/lib/edge-store --tokens /etc/edge-store/tokens \
+    --mqttsn-dtls-listen 0.0.0.0:1885
+```
+
+- **Keys.** There is no certificate to manage: the handshake uses a pre-shared key. The PSK identity is the gateway id, and the key is HMAC-SHA256 of a fixed label under the gateway's token (`edge_common::mqttsn::dtls_psk`), so the token in the store's `--tokens` file and in the agent's configuration is all either side needs. A gateway that is not in the tokens file, or has another token, cannot finish a handshake.
+- **Cipher.** `TLS_PSK_WITH_AES_128_GCM_SHA256` with the extended master secret, through [webrtc-dtls](https://crates.io/crates/webrtc-dtls). DTLS replay protection drops repeated records; batch ids already make replayed batches harmless.
+- **Binding.** A session may only `CONNECT` as the gateway id it authenticated as, and every batch inside is still signed with that gateway's token.
+- **Datagram size.** Each record adds 37 bytes; the agent subtracts them when it sizes batches to `uplink.mqttsn_max_datagram`.
+- **Recovery.** When the store restarts or a NAT forgets the mapping, the agent's acknowledgements stop, it reconnects and makes a new handshake; the WAL keeps every unacknowledged batch meanwhile. Datagrams of a session the store no longer knows are dropped without allocating anything (only a ClientHello creates a session); sessions idle for ten minutes are closed.
+- **No forward secrecy.** The PSK suite has no ephemeral key exchange, so someone who records the traffic and later obtains the gateway's token can decrypt it. Rotate tokens when a gateway is retired, or use `wss://` where forward secrecy matters.
+
+Plain `--mqttsn-listen` and `--mqttsn-dtls-listen` can run side by side (different ports) while gateways move over.
 
 ## Sign-in for the UI and API
 
@@ -68,7 +92,7 @@ Without `--auth`, anyone who can reach the store can read every gateway's data, 
 | A device that is not a gateway writes events | Per-gateway tokens: unsigned or wrongly signed batches are refused |
 | One gateway writes into another's stream | The token is per gateway and the batch names the gateway it signs for |
 | Replayed or duplicated batches | Batch ids are strictly increasing; replays are acknowledged and ignored |
-| Eavesdropping on the uplink | `wss://` (rustls, with the post-quantum hybrid key exchange); MQTT-SN is not encrypted |
+| Eavesdropping on the uplink | `wss://` (rustls, with the post-quantum hybrid key exchange) or `mqttsn+dtls://` (DTLS 1.2, AES-128-GCM, PSK from the gateway token) |
 | A compromised store pushes malicious probes or rules | Bundles are verified against a public key pinned on each gateway |
 | Rollback to an old, vulnerable bundle | Agents only apply versions newer than the one they run |
 | Forged over-the-air status reports | Reports are signed with the gateway's token |

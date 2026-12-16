@@ -178,6 +178,23 @@ impl<'a> Packet<'a> {
     }
 }
 
+/// Identity hint the store sends in a DTLS handshake (`mqttsn+dtls://`).
+pub const DTLS_PSK_HINT: &[u8] = b"edge-twin mqtt-sn";
+
+/// Bytes DTLS 1.2 with AES-128-GCM adds to a datagram: record header (13),
+/// explicit nonce (8) and authentication tag (16).
+pub const DTLS_OVERHEAD: usize = 37;
+
+/// A gateway's DTLS pre-shared key: HMAC-SHA256 under its uplink token of a
+/// fixed label, so the token itself keys nothing but batch signatures. The
+/// PSK identity is the gateway id in hex.
+pub fn dtls_psk(token: &[u8]) -> Vec<u8> {
+    use hmac::Mac;
+    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(token).expect("any key length");
+    m.update(b"edge-twin/mqtt-sn/dtls-psk/v1");
+    m.finalize().into_bytes().to_vec()
+}
+
 /// MQTT-SN message id for a batch (never 0).
 pub fn msg_id_for(batch_id: u64) -> u16 {
     (batch_id % 65_535) as u16 + 1
@@ -224,5 +241,14 @@ mod tests {
         assert_eq!(msg_id_for(0), 1);
         assert_eq!(msg_id_for(65_534), 65_535);
         assert_eq!(msg_id_for(65_535), 1);
+    }
+
+    #[test]
+    fn dtls_keys_differ_per_token_and_from_the_token() {
+        let a = dtls_psk(b"correct-horse-battery-staple");
+        assert_eq!(a.len(), 32);
+        assert_eq!(a, dtls_psk(b"correct-horse-battery-staple"));
+        assert_ne!(a, dtls_psk(b"correct-horse-battery-stapler"));
+        assert_ne!(&a[..], &b"correct-horse-battery-staple"[..]);
     }
 }

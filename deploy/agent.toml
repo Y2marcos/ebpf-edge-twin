@@ -2,7 +2,8 @@
 #
 # Hex id of this gateway. Leave empty to derive one from /etc/machine-id.
 gateway_id = "00c0ffee00000001"
-# Event store ingest endpoint: ws:// or wss:// (WebSocket, TLS) or mqttsn://host:1884 (UDP).
+# Event store ingest endpoint: ws:// or wss:// (WebSocket, TLS), mqttsn://host:1884
+# (UDP) or mqttsn+dtls://host:1885 (UDP encrypted with DTLS 1.2; needs a token).
 store_url = "ws://twin.example.internal:7070/ingest"
 # IPv4 and IPv6 destinations that audited services (check_connect = true) may connect to.
 connect_allow = ["10.0.0.1", "10.0.0.2", "fd00::1"]

@@ -14,9 +14,9 @@ Then open <http://localhost:7070>. The demo starts:
 
 | Service | What it is |
 |---|---|
-| `store` | The event store with the twin UI on port 7070, MQTT-SN on UDP 1884, a 1 GB disk budget per gateway, alert notifications and an over-the-air bundle directory |
+| `store` | The event store with the twin UI on port 7070, MQTT-SN on UDP 1884 (plain) and 1885 (DTLS), a 1 GB disk budget per gateway, alert notifications and an over-the-air bundle directory |
 | `gateway-websocket` | Simulated gateway `00c0ffee00000002`, 3,000 CAN frames/s over WebSocket |
-| `gateway-mqttsn` | Simulated gateway `00c0ffee00000003`, 1,000 CAN frames/s over MQTT-SN (UDP) |
+| `gateway-mqttsn` | Simulated gateway `00c0ffee00000003`, 1,000 CAN frames/s over MQTT-SN inside DTLS (encrypted UDP) |
 | `gateway-loaded` | Simulated gateway `00c0ffee00000004`, whose ring buffer runs 97% full, so it sheds load and loses events in the kernel |
 | `alert-sink` | A small webhook receiver on port 8080 that checks each notification's signature and prints it |
 

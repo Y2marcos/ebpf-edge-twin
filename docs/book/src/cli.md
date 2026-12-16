@@ -36,6 +36,8 @@ Options:
           PEM private key for --tls-cert
       --mqttsn-listen <MQTTSN_LISTEN>
           Also accept agents over MQTT-SN (UDP) on this address, e.g. 0.0.0.0:1884
+      --mqttsn-dtls-listen <MQTTSN_DTLS_LISTEN>
+          Also accept agents over MQTT-SN inside DTLS 1.2 (encrypted, PSK from the gateway tokens; needs --tokens) on this address, e.g. 0.0.0.0:1885
       --retain-bytes <RETAIN_BYTES>
           Disk budget per gateway (log, snapshots, alerts), e.g. 2G or 500M. When exceeded, the oldest log segments are removed; the twin state at the new first event is kept as a snapshot
       --retain-for <RETAIN_FOR>

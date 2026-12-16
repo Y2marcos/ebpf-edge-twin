@@ -104,11 +104,16 @@ async fn main() -> anyhow::Result<()> {
     if token.is_none() {
         tracing::warn!("no uplink token configured: batches are not signed");
     }
-    if cfg.store_url.starts_with("mqttsn://") {
+    let dtls = cfg.store_url.starts_with("mqttsn+dtls://");
+    if dtls && token.is_none() {
+        anyhow::bail!("mqttsn+dtls:// needs an uplink token: the DTLS key is derived from it");
+    }
+    if cfg.store_url.starts_with("mqttsn://") || dtls {
         // One batch per datagram: size batches to fit, and send the stats
         // marker on change or every 250 ms instead of in every small batch.
         let room = cfg.uplink.mqttsn_max_datagram.min(edge_common::mqttsn::MAX_PACKET)
             - edge_common::mqttsn::PUBLISH_OVERHEAD
+            - if dtls { edge_common::mqttsn::DTLS_OVERHEAD } else { 0 }
             - edge_common::wire::BATCH_HEADER_LEN
             - 4
             - edge_common::wire::MAC_LEN;

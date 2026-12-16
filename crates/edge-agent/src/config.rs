@@ -15,7 +15,8 @@ pub struct Config {
     /// Hex gateway id. Empty = derived from /etc/machine-id.
     pub gateway_id: String,
     /// Event store ingest endpoint: `ws://` or `wss://host:port/ingest`
-    /// (WebSocket over TCP, optionally TLS), or `mqttsn://host:port` (UDP).
+    /// (WebSocket over TCP, optionally TLS), `mqttsn://host:port` (UDP) or
+    /// `mqttsn+dtls://host:port` (UDP, encrypted with DTLS 1.2; needs a token).
     pub store_url: String,
     pub uplink: UplinkSettings,
     pub probes: ProbeConfig,

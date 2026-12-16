@@ -45,6 +45,10 @@ struct Args {
     /// Also accept agents over MQTT-SN (UDP) on this address, e.g. 0.0.0.0:1884.
     #[arg(long)]
     mqttsn_listen: Option<String>,
+    /// Also accept agents over MQTT-SN inside DTLS 1.2 (encrypted, PSK from
+    /// the gateway tokens; needs --tokens) on this address, e.g. 0.0.0.0:1885.
+    #[arg(long, requires = "tokens")]
+    mqttsn_dtls_listen: Option<String>,
     /// Disk budget per gateway (log, snapshots, alerts), e.g. 2G or 500M.
     /// When exceeded, the oldest log segments are removed; the twin state at
     /// the new first event is kept as a snapshot.
@@ -184,6 +188,15 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             if let Err(e) = edge_store::mqttsn::serve(sock, s).await {
                 tracing::error!("MQTT-SN endpoint stopped: {e}");
+            }
+        });
+    }
+
+    if let Some(addr) = args.mqttsn_dtls_listen.clone() {
+        let s = store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = edge_store::mqttsn::serve_dtls(&addr, s).await {
+                tracing::error!("MQTT-SN over DTLS endpoint stopped: {e:#}");
             }
         });
     }

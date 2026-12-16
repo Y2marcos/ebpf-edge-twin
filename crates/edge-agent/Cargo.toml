@@ -38,6 +38,10 @@ toml = "1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# MQTT-SN over DTLS 1.2 (PSK derived from the gateway token).
+webrtc-dtls = "0.12"
+webrtc-util = { version = "0.11", default-features = false, features = ["conn"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 edge-store = { path = "../edge-store" }

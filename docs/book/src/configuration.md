@@ -18,7 +18,7 @@ The samples below are included from `deploy/` in the repository, so they are alw
 Notes:
 
 - `gateway_id` is 16 hex digits. It must match the store's tokens file when the store has one.
-- `store_url` picks the transport: `ws://` or `wss://` (WebSocket, with TLS for `wss`) or `mqttsn://host:port` (UDP).
+- `store_url` picks the transport: `ws://` or `wss://` (WebSocket, with TLS for `wss`), `mqttsn://host:port` (UDP) or `mqttsn+dtls://host:port` (UDP encrypted with DTLS 1.2, which needs `uplink.token` or `uplink.token_file`).
 - Syscalls in `[[policies]]` can be names, resolved for the gateway's own architecture, or numbers. `connect_allow` takes IPv4 and IPv6 addresses.
 - Over-the-air rule bundles replace `[[policies]]`, `connect_allow` and `critical_can_ids` as a whole. Once a bundle is applied, it wins over this file, also after a restart; the file's values come back only if the agent's `ota.dir` is cleared.
 - `wal.dir` can point at tmpfs on boards whose flash should not take the write load; the WAL then survives agent restarts but not reboots.
@@ -33,7 +33,7 @@ The store is configured with flags. A typical production command line:
 edge-store --data /var/lib/edge-store --listen 0.0.0.0:7070 \
     --tokens /etc/edge-store/tokens \
     --tls-cert /etc/edge-store/cert.pem --tls-key /etc/edge-store/key.pem \
-    --mqttsn-listen 0.0.0.0:1884 \
+    --mqttsn-dtls-listen 0.0.0.0:1885 \
     --dbc /etc/edge-twin/gateway.dbc --rules /etc/edge-twin/rules.json \
     --retain-bytes 20G --retain-for 90d \
     --alerts /etc/edge-twin/alerts.toml \

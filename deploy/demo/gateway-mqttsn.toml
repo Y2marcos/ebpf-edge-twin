@@ -1,6 +1,8 @@
-# Simulated gateway streaming over MQTT-SN / UDP (demo).
+# Simulated gateway streaming over MQTT-SN / UDP inside DTLS 1.2 (demo). The
+# DTLS key is derived from the token below; mqttsn://store:1884 is the same
+# without encryption.
 gateway_id = "00c0ffee00000003"
-store_url = "mqttsn://store:1884"
+store_url = "mqttsn+dtls://store:1885"
 
 [uplink]
 token = "demo-token-mqttsn-gateway-00000003"

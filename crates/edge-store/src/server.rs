@@ -248,6 +248,15 @@ impl Store {
         }
     }
 
+    /// The token of one gateway, if a tokens file is loaded and lists it.
+    pub fn token(&self, gw: u64) -> Option<Vec<u8>> {
+        self.tokens.as_ref()?.get(&gw).cloned()
+    }
+
+    pub fn has_tokens(&self) -> bool {
+        self.tokens.is_some()
+    }
+
     /// Require signed batches from these gateways only.
     pub fn with_tokens(mut self, tokens: BTreeMap<u64, Vec<u8>>) -> Self {
         self.tokens = Some(tokens);

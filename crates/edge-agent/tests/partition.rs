@@ -262,3 +262,95 @@ async fn mqttsn_over_a_lossy_link() {
     println!("batches {} resent {} out of order {out_of_order} duplicates {duplicates}", g.batches, stats.resent.load(Ordering::Relaxed));
     assert_complete(&store, &g);
 }
+
+/// Forwards datagrams both ways and counts them, and those that carry the
+/// MQTT-SN topic or a batch header in clear.
+async fn sniffing_relay(upstream: SocketAddr) -> (SocketAddr, Arc<Mutex<(u64, u64)>>) {
+    fn readable(d: &[u8]) -> bool {
+        // The PSK identity (the gateway id) is part of the handshake and in
+        // clear by design; the topic and batches ("EGB1" magic) must not be.
+        d.windows(5).any(|w| w == b"edge/") || d.windows(4).any(|w| w == b"EGB1")
+    }
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    back.connect(upstream).await.unwrap();
+    let addr = front.local_addr().unwrap();
+    let seen: Arc<Mutex<(u64, u64)>> = Arc::default();
+    let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+    {
+        let (front, back, seen, client) = (front.clone(), back.clone(), seen.clone(), client.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                let (n, from) = front.recv_from(&mut buf).await.unwrap();
+                *client.lock().unwrap() = Some(from);
+                {
+                    let mut s = seen.lock().unwrap();
+                    s.0 += 1;
+                    s.1 += readable(&buf[..n]) as u64;
+                }
+                let _ = back.send(&buf[..n]).await;
+            }
+        });
+    }
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            let n = back.recv(&mut buf).await.unwrap();
+            {
+                let mut s = seen2.lock().unwrap();
+                s.0 += 1;
+                s.1 += readable(&buf[..n]) as u64;
+            }
+            let to = *client.lock().unwrap();
+            if let Some(to) = to {
+                let _ = front.send_to(&buf[..n], to).await;
+            }
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mqttsn_over_dtls_on_a_lossy_link() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1,400-byte datagrams leave room for the DTLS record overhead.
+    let g = fill_wal(dir.path(), BatchConfig { max_events: 11, max_latency_ms: 0, marker_every_ms: Some(250) });
+    let tokens = edge_store::parse_tokens(&format!("{GW:016x} correct-horse-battery-staple\n")).unwrap();
+    let store = Arc::new(Store::open(dir.path().join("store"), store_cfg()).unwrap().with_tokens(tokens));
+    let ep = edge_store::mqttsn::DtlsEndpoint::bind("127.0.0.1:0", store.clone()).await.unwrap();
+    let relay = lossy_relay(ep.local_addr(), 0.05).await;
+    tokio::spawn(ep.run());
+    let (sniffer, sniffed) = sniffing_relay(relay).await;
+
+    let settings = UplinkSettings { mqttsn_retry_ms: 100, ..Default::default() };
+    let stats = Arc::new(UplinkStats::default());
+    let url = format!("mqttsn+dtls://{sniffer}");
+    tokio::spawn(uplink::run(uplink(&url, &g, settings, Some("correct-horse-battery-staple"), &stats)));
+    wait_until("an empty WAL", || g.wal.lock().unwrap().pending().is_empty()).await;
+    println!("batches {} resent {}", g.batches, stats.resent.load(Ordering::Relaxed));
+    assert_complete(&store, &g);
+    // Everything on the wire was DTLS: no MQTT-SN topic, no batch in clear.
+    let (datagrams, clear) = { let s = sniffed.lock().unwrap(); (s.0, s.1) };
+    assert!(datagrams as usize > g.batches, "{datagrams} datagrams");
+    assert_eq!(clear, 0, "datagrams with readable MQTT-SN content");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dtls_refuses_a_gateway_with_the_wrong_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = fill_wal(dir.path(), BatchConfig { max_events: 11, max_latency_ms: 0, marker_every_ms: Some(250) });
+    let tokens = edge_store::parse_tokens(&format!("{GW:016x} correct-horse-battery-staple\n")).unwrap();
+    let store = Arc::new(Store::open(dir.path().join("store"), store_cfg()).unwrap().with_tokens(tokens));
+    let ep = edge_store::mqttsn::DtlsEndpoint::bind("127.0.0.1:0", store.clone()).await.unwrap();
+    let url = format!("mqttsn+dtls://{}", ep.local_addr());
+    tokio::spawn(ep.run());
+    let settings = UplinkSettings { mqttsn_retry_ms: 100, ..Default::default() };
+    let stats = Arc::new(UplinkStats::default());
+    tokio::spawn(uplink::run(uplink(&url, &g, settings, Some("not-the-right-token-at-all"), &stats)));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!stats.connected.load(Ordering::Relaxed));
+    assert_eq!(stats.acked.load(Ordering::Relaxed), 0);
+    assert!(store.inspect(GW, |p| p.log.len()).is_none(), "nothing reached the store");
+}

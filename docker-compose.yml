@@ -1,5 +1,6 @@
 # One-command demo: the event store with its twin UI, and three simulated
-# gateways: one over WebSocket, one over MQTT-SN (UDP), and one whose ring
+# gateways: one over WebSocket, one over MQTT-SN inside DTLS (encrypted UDP),
+# and one whose ring
 # buffer runs nearly full. Each signs its batches with its own token; the
 # store refuses anything else. Live alerts go to a small webhook receiver
 # that prints them (docker compose logs -f alert-sink).
@@ -21,6 +22,7 @@ services:
       - edge-store
       - --listen=0.0.0.0:7070
       - --mqttsn-listen=0.0.0.0:1884
+      - --mqttsn-dtls-listen=0.0.0.0:1885
       - --data=/data
       - --tokens=/etc/edge-demo/tokens
       - --dbc=/etc/edge-twin/gateway.dbc

@@ -73,7 +73,11 @@ impl Uplink {
 pub async fn run(u: Uplink) {
     if let Some(addr) = u.url.strip_prefix("mqttsn://") {
         let addr = addr.trim_end_matches('/').to_string();
-        return crate::mqttsn::run(addr, u).await;
+        return crate::mqttsn::run(addr, false, u).await;
+    }
+    if let Some(addr) = u.url.strip_prefix("mqttsn+dtls://") {
+        let addr = addr.trim_end_matches('/').to_string();
+        return crate::mqttsn::run(addr, true, u).await;
     }
     let tls = if u.url.starts_with("wss://") {
         match tls_connector(u.settings.ca_file.as_deref()) {

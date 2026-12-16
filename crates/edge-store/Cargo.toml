@@ -43,6 +43,10 @@ getrandom = "0.3"
 argon2 = "0.5"
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls", "webpki-roots", "aws-lc-rs"] }
 
+# MQTT-SN over DTLS 1.2 (PSK derived from the gateway token).
+webrtc-dtls = "0.12"
+webrtc-util = { version = "0.11", default-features = false, features = ["conn"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

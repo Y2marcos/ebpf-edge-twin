@@ -30,6 +30,7 @@ scripts/can-traffic.sh vcan0 10000      # about 10,000 frames/s with can-utils
 | `ws://host:7070/ingest` | WebSocket over TCP | Trusted networks, development |
 | `wss://host:7070/ingest` | WebSocket over TLS | Ethernet or Wi-Fi backhaul over untrusted networks |
 | `mqttsn://host:1884` | MQTT-SN over UDP | Lossy cellular links (LTE, NB-IoT) where TCP stalls; batches are sized to one datagram (`uplink.mqttsn_max_datagram`, default 1,400 bytes) |
+| `mqttsn+dtls://host:1885` | MQTT-SN inside DTLS 1.2 | The same links when the traffic must not be readable; needs an uplink token (the DTLS key is derived from it) |
 
 **7. Impair the network** to test partition tolerance: `sudo scripts/netem.sh eth0 partition`, then `sudo scripts/netem.sh eth0 clear`.
 
