@@ -1,7 +1,7 @@
 //! HTTP + WebSocket front end: batch ingest from agents, and the twin API used
 //! by the web UI (seek, scrub, timeline, counterfactual replay).
 
-use crate::partition::{IngestOutcome, Partition, PartitionConfig, PartitionMeta};
+use crate::partition::{DiskUsage, IngestOutcome, Partition, PartitionConfig, PartitionMeta, RetentionState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -78,6 +78,50 @@ pub fn parse_tokens(text: &str) -> anyhow::Result<BTreeMap<u64, Vec<u8>>> {
         out.insert(gw, token.as_bytes().to_vec());
     }
     Ok(out)
+}
+
+/// Parse a byte size such as `512M`, `20G` or `1048576` (binary units).
+pub fn parse_size(s: &str) -> anyhow::Result<u64> {
+    let t = s.trim();
+    let (num, mul) = match t.char_indices().find(|(_, c)| c.is_ascii_alphabetic()) {
+        Some((i, _)) => {
+            let unit = t[i..].to_ascii_uppercase();
+            let mul: u64 = match unit.trim_end_matches("IB").trim_end_matches('B') {
+                "" => 1,
+                "K" => 1 << 10,
+                "M" => 1 << 20,
+                "G" => 1 << 30,
+                "T" => 1 << 40,
+                _ => anyhow::bail!("unknown size unit in '{s}' (use K, M, G or T)"),
+            };
+            (&t[..i], mul)
+        }
+        None => (t, 1),
+    };
+    let v: f64 = num.trim().parse().map_err(|_| anyhow::anyhow!("bad size '{s}'"))?;
+    if !(v.is_finite() && v > 0.0) {
+        anyhow::bail!("size must be positive: '{s}'");
+    }
+    Ok((v * mul as f64) as u64)
+}
+
+/// Parse a duration such as `90s`, `30m`, `12h` or `7d`.
+pub fn parse_duration(s: &str) -> anyhow::Result<Duration> {
+    let t = s.trim();
+    let i = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
+    let v: f64 = t[..i].trim().parse().map_err(|_| anyhow::anyhow!("bad duration '{s}'"))?;
+    let unit = match &t[i..] {
+        "s" | "" => 1.0,
+        "m" | "min" => 60.0,
+        "h" => 3_600.0,
+        "d" => 86_400.0,
+        "w" => 604_800.0,
+        u => anyhow::bail!("unknown duration unit '{u}' (use s, m, h, d or w)"),
+    };
+    if !(v.is_finite() && v > 0.0) {
+        anyhow::bail!("duration must be positive: '{s}'");
+    }
+    Ok(Duration::from_secs_f64(v * unit))
 }
 
 struct Part {
@@ -225,6 +269,37 @@ impl Store {
                 if let Err(e) = p.p.flush(true) {
                     tracing::error!("idle flush failed: {e}");
                 }
+            }
+        }
+    }
+
+    /// Pack sealed segments and apply the retention policy to every gateway.
+    /// Packing runs outside the partition lock (sealed segments never change);
+    /// only the swap and the retention run take it.
+    pub fn maintain(&self) {
+        let parts: Vec<_> = self.parts.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (id, p) in parts {
+            if self.cfg.retention.pack {
+                let jobs = p.lock().unwrap().p.pack_jobs();
+                for j in jobs {
+                    match crate::log::pack_segment(&j) {
+                        Ok(_) => match p.lock().unwrap().p.install_packed(&j) {
+                            Ok(Some(saved)) => {
+                                tracing::info!(gateway = format!("{id:016x}"), first = j.first, saved, "packed segment")
+                            }
+                            Ok(None) => {}
+                            Err(e) => tracing::error!(gateway = format!("{id:016x}"), "installing packed segment: {e}"),
+                        },
+                        Err(e) => {
+                            let _ = std::fs::remove_file(j.dst.with_extension("lz.tmp"));
+                            tracing::error!(gateway = format!("{id:016x}"), first = j.first, "packing segment: {e}");
+                        }
+                    }
+                }
+            }
+            let mut g = p.lock().unwrap();
+            if let Err(e) = g.p.enforce_retention(&self.cfg, SystemTime::now()) {
+                tracing::error!(gateway = format!("{id:016x}"), "retention: {e}");
             }
         }
     }
@@ -405,6 +480,7 @@ async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
             let p = p.lock().unwrap();
             let (m, head) = (&p.p.meta, p.p.head());
             let lbl = format!("{{gateway=\"{id:016x}\"}}");
+            let disk = p.p.disk_usage(s.cfg.retention.max_bytes);
             let last_wall =
                 head.last_key.map_or(0.0, |k| (k.timestamp_ns as i128 + m.mono_to_wall_ns as i128) as f64 / 1e9);
             for (name, v) in [
@@ -423,6 +499,12 @@ async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
                 ("edge_gateway_syscall_alerts_total", head.counts.syscall_alerts as f64),
                 ("edge_gateway_alerts_total", head.derived.alerts_total as f64),
                 ("edge_gateway_last_event_timestamp_seconds", last_wall),
+                ("edge_gateway_first_retained_index", p.p.log.first_index() as f64),
+                ("edge_gateway_disk_bytes", disk.total_bytes as f64),
+                ("edge_gateway_log_bytes", disk.log_bytes as f64),
+                ("edge_gateway_disk_budget_bytes", disk.budget_bytes.map_or(f64::NAN, |b| b as f64)),
+                ("edge_gateway_retention_dropped_events_total", p.p.retention.dropped_events as f64),
+                ("edge_gateway_packed_saved_bytes_total", p.p.retention.packed_saved_bytes as f64),
             ] {
                 rows.entry(name).or_default().push((lbl.clone(), v));
             }
@@ -454,6 +536,12 @@ fn gateway_help(name: &str) -> String {
         "edge_gateway_syscall_alerts_total" => "Syscall policy alerts in the log.",
         "edge_gateway_alerts_total" => "Twin alerts raised under the production rules.",
         "edge_gateway_last_event_timestamp_seconds" => "Wall-clock time of the newest committed event.",
+        "edge_gateway_first_retained_index" => "First event index still stored after retention.",
+        "edge_gateway_disk_bytes" => "Bytes on disk: log segments, snapshots, alerts and late events.",
+        "edge_gateway_log_bytes" => "Bytes on disk of the event log segments.",
+        "edge_gateway_disk_budget_bytes" => "Per-gateway disk budget (NaN when unlimited).",
+        "edge_gateway_retention_dropped_events_total" => "Events removed by retention.",
+        "edge_gateway_packed_saved_bytes_total" => "Bytes saved by packing sealed segments.",
         _ => "",
     }
     .to_string()
@@ -462,12 +550,17 @@ fn gateway_help(name: &str) -> String {
 #[derive(Serialize)]
 struct GatewayInfo {
     id: String,
+    /// One past the newest event index.
     events: u64,
+    /// First event index still stored (retention removes older ones).
+    first_index: u64,
     pending: usize,
     first: Option<EventKey>,
     last: Option<EventKey>,
     snapshots: usize,
     meta: PartitionMeta,
+    disk: DiskUsage,
+    retention: RetentionState,
 }
 
 async fn gateways(State(s): State<AppState>) -> Result<Json<Vec<GatewayInfo>>, ApiError> {
@@ -480,11 +573,14 @@ async fn gateways(State(s): State<AppState>) -> Result<Json<Vec<GatewayInfo>>, A
             out.push(GatewayInfo {
                 id: format!("{id:016x}"),
                 events: log.len(),
+                first_index: log.first_index(),
                 pending: p.p.pending(),
-                first: log.key_at(0)?,
+                first: log.key_at(log.first_index())?,
                 last: log.last_key(),
                 snapshots: p.p.snaps.indices().len(),
                 meta: p.p.meta.clone(),
+                disk: p.p.disk_usage(s.cfg.retention.max_bytes),
+                retention: p.p.retention.clone(),
             });
         }
         Ok(out)
@@ -506,6 +602,7 @@ struct StateResponse {
     seek: SeekStats,
     seek_ms: f64,
     len: u64,
+    first_index: u64,
     mono_to_wall_ns: i64,
     state: TwinState,
 }
@@ -529,7 +626,14 @@ async fn state_at(
         let state = r.into_state();
         let seek_ms = started.elapsed().as_secs_f64() * 1e3;
         p.cursor = Some(state.clone());
-        Ok(StateResponse { seek, seek_ms, len: p.log.len(), mono_to_wall_ns: p.meta.mono_to_wall_ns, state })
+        Ok(StateResponse {
+            seek,
+            seek_ms,
+            len: p.log.len(),
+            first_index: p.log.first_index(),
+            mono_to_wall_ns: p.meta.mono_to_wall_ns,
+            state,
+        })
     })
     .await?;
     Ok(Json(res))
@@ -548,6 +652,8 @@ struct TimelinePoint {
 #[derive(Serialize)]
 struct Timeline {
     len: u64,
+    /// First event index still stored.
+    first_index: u64,
     first: Option<EventKey>,
     last: Option<EventKey>,
     /// One point per snapshot plus the live head: cumulative counters, so the
@@ -585,7 +691,8 @@ async fn timeline(State(s): State<AppState>, Path(gw): Path<String>) -> Result<J
         }
         Ok(Timeline {
             len: p.log.len(),
-            first: p.log.key_at(0)?,
+            first_index: p.log.first_index(),
+            first: p.log.key_at(p.log.first_index())?,
             last: p.log.last_key(),
             points,
             alerts: head.derived.alerts.iter().cloned().collect(),
@@ -644,6 +751,12 @@ struct FleetGateway {
     drops: Vec<FleetDrops>,
     alerts_total: u64,
     last_alert: Option<edge_twin::Alert>,
+    /// Bytes on disk, and the per-gateway budget if one is set.
+    disk_bytes: u64,
+    disk_budget_bytes: Option<u64>,
+    /// First event index still stored, and events removed by retention.
+    first_index: u64,
+    dropped_events: u64,
 }
 
 /// Health and loss counters of every gateway, for the fleet view.
@@ -748,6 +861,10 @@ async fn fleet(State(s): State<AppState>) -> Result<Json<Vec<FleetGateway>>, Api
                 drops,
                 alerts_total: p.marks_total(),
                 last_alert: p.marks().back().cloned(),
+                disk_bytes: p.disk_usage(None).total_bytes,
+                disk_budget_bytes: s.cfg.retention.max_bytes,
+                first_index: p.log.first_index(),
+                dropped_events: p.retention.dropped_events,
             });
         }
         Ok(out)
@@ -894,9 +1011,10 @@ async fn events(
     let gw = parse_gw(&gw)?;
     let v = with_part(s, gw, move |part, _| {
         let mut out = Vec::new();
-        let mut i = q.from;
+        let from = q.from.max(part.p.log.first_index());
+        let mut i = from;
         let arch = part.p.head().arch;
-        part.p.log.visit(q.from..q.from + q.limit.min(1000), &mut |e| {
+        part.p.log.visit(from..from + q.limit.min(1000), &mut |e| {
             out.push(EventView::new(i, e, arch));
             i += 1;
         })?;

@@ -21,6 +21,8 @@ fn main() {
         policy: SnapshotPolicy::default(),
         reorder_window_ns: 50_000_000,
         durable: false,
+        segment_events: edge_store::log::DEFAULT_SEGMENT_EVENTS,
+        retention: Default::default(),
     };
     let mut p = Partition::open(&dir, 1, &cfg).unwrap();
     let span = (n as u64 / 10_000).max(1) * 1_000_000_000;
@@ -45,22 +47,36 @@ fn main() {
 
     let first = p.log.key_at(0).unwrap().unwrap().timestamp_ns;
     let last = p.log.last_key().unwrap().timestamp_ns;
-    let mut rng = Rng::new(9);
-    let mut lat = Vec::new();
-    for _ in 0..seeks {
-        let t = first + rng.below(last - first + 1);
-        let mut r = Replayer::new(cfg.twin.clone(), &p.log, &p.snaps);
-        let s = Instant::now();
-        r.seek_time(1, t).unwrap();
-        lat.push(s.elapsed().as_secs_f64() * 1e3);
+    let bench = |p: &Partition, label: &str| {
+        let mut rng = Rng::new(9);
+        let mut lat = Vec::new();
+        for _ in 0..seeks {
+            let t = first + rng.below(last - first + 1);
+            let mut r = Replayer::new(cfg.twin.clone(), &p.log, &p.snaps);
+            let s = Instant::now();
+            r.seek_time(1, t).unwrap();
+            lat.push(s.elapsed().as_secs_f64() * 1e3);
+        }
+        lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |q: f64| lat[((lat.len() - 1) as f64 * q) as usize];
+        println!(
+            "cold seek from disk ({label}, {:.1} bytes/event) over {seeks} random timestamps: p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+            p.disk_usage(None).bytes_per_event,
+            pct(0.5),
+            pct(0.99),
+            lat[lat.len() - 1]
+        );
+    };
+    bench(&p, "plain segments");
+
+    // Pack every sealed segment, as the store does in the background.
+    let t0 = Instant::now();
+    for j in p.pack_jobs() {
+        edge_store::log::pack_segment(&j).unwrap();
+        p.install_packed(&j).unwrap();
     }
-    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let pct = |q: f64| lat[((lat.len() - 1) as f64 * q) as usize];
-    println!(
-        "cold seek from disk over {seeks} random timestamps: p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
-        pct(0.5),
-        pct(0.99),
-        lat[lat.len() - 1]
-    );
+    let u = p.disk_usage(None);
+    println!("packed {} of {} segments in {:.2?}", u.packed_segments, u.segments, t0.elapsed());
+    bench(&p, "packed segments");
     std::fs::remove_dir_all(&dir).ok();
 }

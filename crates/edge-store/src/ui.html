@@ -156,12 +156,13 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const KIND = {1: "CAN", 2: "drop", 3: "syscall", 4: "agent stats"};
-let gw = null, len = 0, timeline = null, cursor = 0, live = true, busy = false, pendingSeek = null, monoToWall = 0;
+let gw = null, len = 0, base = 0, timeline = null, cursor = 0, live = true, busy = false, pendingSeek = null, monoToWall = 0;
 let SYS = {}, sysArch = null; // syscall number -> name for the gateway's architecture
 let tlHits = [], view = "twin", cfRep = null, cfHits = {base: [], cand: []}, cfHover = null;
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const fmtN = (n) => Number(n).toLocaleString();
+const fmtBytes = (b) => { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return `${b < 10 && i ? b.toFixed(1) : Math.round(b)} ${u[i]}`; };
 const hex = (n, w = 3) => "0x" + (n >>> 0).toString(16).toUpperCase().padStart(w, "0");
 const canKey = (k) => (k & 0x80000000) ? hex(k & 0x1FFFFFFF, 8) + " ext" : hex(k);
 const secs = (ns) => (ns / 1e9).toFixed(3) + " s";
@@ -276,21 +277,23 @@ function drawTimeline() {
   g.scale(dpr, dpr);
   g.clearRect(0, 0, w, h);
   if (!timeline || !len) return;
-  const x = (i) => (i / len) * (w - GUTTER) + 1;
+  const x = (i) => ((i - base) / Math.max(1, len - base)) * (w - GUTTER) + 1;
   const pts = timeline.points;
   // Per-interval activity: deltas between consecutive cumulative points.
-  let prev = {index: 0, can_frames: 0, skb_drops: 0, syscall_alerts: 0, alerts_total: 0};
-  const segs = pts.map((p) => { const s = {from: prev.index, to: p.index, can: p.can_frames - prev.can_frames, drops: p.skb_drops - prev.skb_drops, alerts: p.alerts_total - prev.alerts_total}; prev = p; return s; });
+  // After retention the first point is the snapshot at the oldest kept event.
+  const trimmed = base > 0 && pts.length && pts[0].index === base;
+  let prev = trimmed ? pts[0] : {index: 0, can_frames: 0, skb_drops: 0, syscall_alerts: 0, alerts_total: 0};
+  const segs = (trimmed ? pts.slice(1) : pts).map((p) => { const s = {from: prev.index, to: p.index, can: p.can_frames - prev.can_frames, drops: p.skb_drops - prev.skb_drops, alerts: p.alerts_total - prev.alerts_total}; prev = p; return s; });
   const maxDropRate = Math.max(1e-9, ...segs.map((s) => s.drops / Math.max(1, s.to - s.from)));
-  const base = h - 18;
+  const floor = h - 18;
   laneLabels(g, w, LANE_TOP);
   g.fillStyle = "rgba(38,43,53,.6)"; g.fillRect(w - GUTTER + 2, 0, 1, h);
   for (const s of segs) {
     const x0 = x(s.from), x1 = Math.max(x0 + 1, x(s.to));
     g.fillStyle = "rgba(79,143,214,0.35)";
-    g.fillRect(x0, base - 40, x1 - x0 - 0.5, 40);
+    g.fillRect(x0, floor - 40, x1 - x0 - 0.5, 40);
     const dr = s.drops / Math.max(1, s.to - s.from) / maxDropRate;
-    if (s.drops) { g.fillStyle = "rgba(224,102,79,0.85)"; g.fillRect(x0, base - 40 - dr * 40, x1 - x0 - 0.5, dr * 40); }
+    if (s.drops) { g.fillStyle = "rgba(224,102,79,0.85)"; g.fillRect(x0, floor - 40 - dr * 40, x1 - x0 - 0.5, dr * 40); }
   }
   if (whyFor) {
     const a = (timeline.marks || []).find((m) => m.index === whyFor.index && tagOf(m) === whyFor.tag);
@@ -309,12 +312,12 @@ function drawTimeline() {
 
 function render(res) {
   const s = res.state;
-  cursor = res.seek.index; len = res.len; monoToWall = res.mono_to_wall_ns;
-  $("slider").max = len; $("slider").value = cursor;
+  cursor = res.seek.index; len = res.len; base = res.first_index || 0; monoToWall = res.mono_to_wall_ns;
+  $("slider").min = base; $("slider").max = len; $("slider").value = cursor;
   const k = s.last_key;
   const wall = k ? new Date((k.timestamp_ns + monoToWall) / 1e6).toISOString().replace("T", " ").replace("Z", " UTC") : "-";
   const from = res.seek.snapshot == null ? "cursor" : `snapshot #${fmtN(res.seek.snapshot)}`;
-  $("readout").innerHTML = `Event <b>${fmtN(cursor)}</b> of ${fmtN(len)} · epoch ${s.epoch} · kernel time <b>${k ? secs(k.timestamp_ns) : "-"}</b> · wall clock <b>${wall}</b> · rebuilt from ${from} + ${fmtN(res.seek.replayed)} deltas in <b>${res.seek_ms.toFixed(1)} ms</b>`;
+  $("readout").innerHTML = `Event <b>${fmtN(cursor)}</b> of ${fmtN(len)} · epoch ${s.epoch} · kernel time <b>${k ? secs(k.timestamp_ns) : "-"}</b> · wall clock <b>${wall}</b> · rebuilt from ${from} + ${fmtN(res.seek.replayed)} deltas in <b>${res.seek_ms.toFixed(1)} ms</b>${base ? ` · oldest kept #${fmtN(base)}` : ""}`;
 
   const now = k ? k.timestamp_ns : 0;
   $("signals").innerHTML = table(["Signal", "Value#", "Unit", "Age#"], Object.entries(s.signals).map(([n, v]) =>
@@ -345,7 +348,7 @@ function renderLegend() {
   for (const a of timeline.marks || []) counts[laneOf(a)[0]]++;
   $("legend").innerHTML = LANES.map((l, i) => `<span><i class="sw" style="background:${l.color}"></i>${l.name} <b>${counts[i]}</b></span>`).join("") +
     `<span><i class="sw" style="background:#8a93a3;width:3px"></i>fixed rule</span><span><i class="sw hollow" style="border-color:#8a93a3"></i>learned baseline</span>` +
-    `<span>${fmtN(timeline.marks_total || 0)} alerts over the whole log</span>`;
+    `<span>${fmtN(timeline.marks_total || 0)} alerts ${base ? `since the oldest kept event (#${fmtN(base)})` : "over the whole log"}</span>`;
 }
 
 async function loadEvents() {
@@ -365,7 +368,7 @@ async function seek(params) {
   busy = false;
   if (pendingSeek) { const p = pendingSeek; pendingSeek = null; seek(p); }
 }
-const seekIndex = (i) => { setLive(false); seek(`index=${Math.max(0, Math.min(len, Math.round(i)))}`); };
+const seekIndex = (i) => { setLive(false); seek(`index=${Math.max(base, Math.min(len, Math.round(i)))}`); };
 function setLive(on) { live = on; $("live").classList.toggle("on", on); }
 
 async function refreshGateways() {
@@ -391,13 +394,13 @@ async function tick() {
     await refreshGateways();
     if (gw) {
       timeline = await api(`/api/gateways/${gw}/timeline`);
-      len = timeline.len;
+      len = timeline.len; base = timeline.first_index || 0;
       renderLegend();
       if (timeline.arch !== sysArch) {
         sysArch = timeline.arch;
         SYS = sysArch === "unknown" ? {} : await api(`/api/syscalls/${sysArch}`);
       }
-      if (!$("cf-to").value) { $("cf-from").value = 0; $("cf-to").value = len; }
+      if (!$("cf-to").value) { $("cf-from").value = base; $("cf-to").value = len; }
       if (live) await seek("");
       else drawTimeline();
     }
@@ -412,7 +415,7 @@ $("live").onclick = () => { setLive(!live); if (live) tick(); };
 const tlSeek = (e) => {
   const r = $("tl").getBoundingClientRect(), my = e.clientY - r.top;
   const hit = my < LANE_TOP + LANES.length * LANE_H ? showTip(e, tlHits) : null;
-  seekIndex(hit ? hit.a.index + 1 : Math.min(1, (e.clientX - r.left - 1) / (r.width - GUTTER)) * len);
+  seekIndex(hit ? hit.a.index + 1 : base + Math.min(1, (e.clientX - r.left - 1) / (r.width - GUTTER)) * (len - base));
   if (hit) explainAlert(hit.a.index, tagOf(hit.a));
 };
 $("tl").onmousemove = (e) => { const r = $("tl").getBoundingClientRect(); if (e.clientY - r.top < LANE_TOP + LANES.length * LANE_H + 4) showTip(e, tlHits); else $("tip").hidden = true; };
@@ -535,7 +538,7 @@ async function renderFleet() {
   const list = await api("/api/fleet");
   const by = (h) => list.filter((g) => g.health === h).length;
   const total = list.reduce((s, g) => s + g.events_per_s, 0);
-  $("fleet-sum").innerHTML = list.length ? `<b>${list.length}</b> gateways · <span class="okc">${by("ok")} ok</span> · <span class="warn">${by("degraded")} degraded</span> · ${by("stale")} stale · <span class="bad">${by("offline")} offline</span> · <b>${fmtN(Math.round(total))}</b> events/s in total · <b>${fmtN(list.reduce((s, g) => s + g.events, 0))}</b> events stored`
+  $("fleet-sum").innerHTML = list.length ? `<b>${list.length}</b> gateways · <span class="okc">${by("ok")} ok</span> · <span class="warn">${by("degraded")} degraded</span> · ${by("stale")} stale · <span class="bad">${by("offline")} offline</span> · <b>${fmtN(Math.round(total))}</b> events/s in total · <b>${fmtN(list.reduce((s, g) => s + g.events - g.first_index, 0))}</b> events stored in <b>${fmtBytes(list.reduce((s, g) => s + g.disk_bytes, 0))}</b>`
     : "No gateways yet. Start an agent pointed at this store.";
   $("cards").innerHTML = list.map((g) => {
     const seen = g.last_seen_s == null ? "never since the store started" : g.last_seen_s < 2 ? "just now" : `${g.last_seen_s < 120 ? g.last_seen_s.toFixed(0) + " s" : (g.last_seen_s / 60).toFixed(0) + " min"} ago`;
@@ -544,7 +547,7 @@ async function renderFleet() {
     const last = g.last_alert ? alertText(g.last_alert) : null;
     return `<div class="card ${g.health}" data-gw="${g.id}">
       <h3><span class="badge ${g.health}">${HEALTH[g.health]}</span><span class="mono">${g.id}</span></h3>
-      <div class="meta">${esc(g.arch)} · epoch ${g.epoch} · last batch ${seen}</div>
+      <div class="meta">${esc(g.arch)} · epoch ${g.epoch} · last batch ${seen} · disk ${fmtBytes(g.disk_bytes)}${g.disk_budget_bytes ? ` of ${fmtBytes(g.disk_budget_bytes)}` : ""}${g.dropped_events ? ` · ${fmtN(g.dropped_events)} oldest events retired` : ""}</div>
       <div class="rate"><div><b>${fmtN(Math.round(g.events_per_s))}</b><div class="dim" style="font-size:11px">events/s (10 s)</div></div><canvas data-spark='${JSON.stringify(g.rate_history)}'></canvas></div>
       <div class="kv">${kv("events", g.events)}${kv("kernel lost", g.kernel_lost, 1)}${kv("shed", g.shed, 1)}${kv("WAL dropped", g.wal_dropped, 1)}
         ${kv("seq gaps", g.unexplained_gaps, 1)}${kv("late events", g.late_events, 1)}${kv("dup batches", g.duplicate_batches)}${kv("alerts", g.alerts_total)}</div>

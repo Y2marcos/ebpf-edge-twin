@@ -21,11 +21,20 @@ pub enum ReplayError {
     Decode(String),
     #[error("log is not ordered at index {0}")]
     Unordered(u64),
+    #[error("events before index {0} were removed by retention and no snapshot covers them")]
+    Retained(u64),
 }
 
 /// Ordered, append-only event log (by [`EventKey`]).
 pub trait EventLog {
+    /// One past the last index (indices are global and never reused).
     fn len(&self) -> u64;
+    /// First index still stored. Retention removes a prefix of the log; the
+    /// store keeps a snapshot at exactly this index, so the state there (and
+    /// everything after it) can still be rebuilt.
+    fn first_index(&self) -> u64 {
+        0
+    }
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -187,14 +196,19 @@ impl<'a, L: EventLog + ?Sized, S: SnapshotStore + ?Sized> Replayer<'a, L, S> {
         self.state.applied
     }
 
-    /// Move to the state after applying events `[0, n)`.
+    /// Move to the state after applying events `[0, n)`. With a retained
+    /// log, positions before [`EventLog::first_index`] clamp to it.
     pub fn seek_index(&mut self, n: u64) -> Result<SeekStats, ReplayError> {
-        let n = n.min(self.log.len());
+        let base = self.log.first_index();
+        let n = n.min(self.log.len()).max(base);
         let pos = self.state.applied;
         let snap = self.snaps.floor(n);
         // Rolling forward from the cursor beats reloading whenever the cursor
         // is already at or past the best snapshot.
-        let continue_forward = pos <= n && snap.is_none_or(|s| pos >= s);
+        let continue_forward = pos <= n && snap.is_none_or(|s| pos >= s) && pos >= base;
+        if !continue_forward && base > 0 && snap.is_none_or(|s| s < base) {
+            return Err(ReplayError::Retained(base));
+        }
         let mut stats = SeekStats { snapshot: None, replayed: 0, index: n };
         if !continue_forward {
             self.state = match snap {
@@ -283,10 +297,14 @@ pub fn counterfactual<L: EventLog + ?Sized, S: SnapshotStore + ?Sized>(
     baseline: &Twin,
     candidate: &Twin,
 ) -> Result<CounterfactualReport, ReplayError> {
+    let base = log.first_index();
     let end = range.end.min(log.len());
-    let begin = range.start.min(end);
-    let warm_from = begin.saturating_sub(warmup);
+    let begin = range.start.max(base).min(end);
+    let warm_from = begin.saturating_sub(warmup).max(base);
     let snap = snaps.floor(warm_from);
+    if base > 0 && snap.is_none_or(|s| s < base) {
+        return Err(ReplayError::Retained(base));
+    }
     let mut base_state = match snap {
         Some(s) => snaps.load(s)?,
         None => TwinState::default(),

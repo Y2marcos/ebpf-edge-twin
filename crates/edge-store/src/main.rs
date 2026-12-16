@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::Parser;
-use edge_store::{parse_tokens, router, PartitionConfig, Store};
+use edge_store::{parse_duration, parse_size, parse_tokens, router, PartitionConfig, Retention, Store};
 use edge_twin::replay::SnapshotPolicy;
 use edge_twin::{Dbc, Rules, Twin};
 use std::path::PathBuf;
@@ -45,6 +45,24 @@ struct Args {
     /// Also accept agents over MQTT-SN (UDP) on this address, e.g. 0.0.0.0:1884.
     #[arg(long)]
     mqttsn_listen: Option<String>,
+    /// Disk budget per gateway (log, snapshots, alerts), e.g. 2G or 500M.
+    /// When exceeded, the oldest log segments are removed; the twin state at
+    /// the new first event is kept as a snapshot.
+    #[arg(long, value_parser = parse_size)]
+    retain_bytes: Option<u64>,
+    /// Remove log segments whose newest event was written longer ago than
+    /// this, e.g. 30d or 12h.
+    #[arg(long, value_parser = parse_duration)]
+    retain_for: Option<Duration>,
+    /// Keep sealed segments uncompressed (they are LZ4-packed by default).
+    #[arg(long)]
+    no_pack: bool,
+    /// Events per log segment, the unit of packing and retention.
+    #[arg(long, default_value_t = edge_store::log::DEFAULT_SEGMENT_EVENTS)]
+    segment_events: u64,
+    /// How often packing and retention run, in seconds.
+    #[arg(long, default_value_t = 10)]
+    maintain_secs: u64,
 }
 
 #[tokio::main]
@@ -69,7 +87,12 @@ async fn main() -> anyhow::Result<()> {
         },
         reorder_window_ns: args.reorder_window_ms * 1_000_000,
         durable: !args.no_fsync,
+        segment_events: args.segment_events.max(1),
+        retention: Retention { max_bytes: args.retain_bytes, max_age: args.retain_for, pack: !args.no_pack },
     };
+    if let Some(b) = args.retain_bytes {
+        tracing::info!(budget_bytes = b, "per-gateway disk budget");
+    }
     let mut store = Store::open(args.data.clone(), cfg)?;
     match &args.tokens {
         Some(p) => {
@@ -88,6 +111,18 @@ async fn main() -> anyhow::Result<()> {
             tick.tick().await;
             let s = flusher.clone();
             let _ = tokio::task::spawn_blocking(move || s.flush_idle(Duration::from_millis(500))).await;
+        }
+    });
+
+    let maintainer = store.clone();
+    let every = Duration::from_secs(args.maintain_secs.max(1));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let s = maintainer.clone();
+            let _ = tokio::task::spawn_blocking(move || s.maintain()).await;
         }
     });
 

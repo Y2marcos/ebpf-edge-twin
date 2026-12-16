@@ -37,6 +37,8 @@ fn store_cfg() -> PartitionConfig {
         policy: SnapshotPolicy { every_events: 5_000, every_ns: u64::MAX },
         reorder_window_ns: 50_000_000,
         durable: false,
+        segment_events: edge_store::log::DEFAULT_SEGMENT_EVENTS,
+        retention: Default::default(),
     }
 }
 
