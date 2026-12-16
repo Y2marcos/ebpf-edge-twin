@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 
 /// eBPF edge gateway agent.
 #[derive(Parser)]
@@ -90,6 +90,15 @@ async fn main() -> anyhow::Result<()> {
     if let Some(c) = args.can {
         cfg.probes.can_interfaces = c.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
     }
+    // Rules and probes applied over the air replace agent.toml's.
+    let base_cfg = cfg.clone();
+    if cfg.ota.enabled() {
+        let st = edge_agent::ota::OtaStateFile::load(&cfg.ota.dir)?;
+        if st.version > 0 {
+            tracing::info!(version = st.version, "running rules and probes from an OTA bundle");
+        }
+        st.overlay(&mut cfg);
+    }
     let gateway_id = cfg.gateway_id()?;
     let token = cfg.uplink.token()?;
     if token.is_none() {
@@ -130,11 +139,26 @@ async fn main() -> anyhow::Result<()> {
         url: cfg.store_url.clone(),
         gateway_id,
         settings: cfg.uplink.clone(),
-        token,
+        token: token.clone(),
         wal: wal.clone(),
         notify: notify.clone(),
         stats: ustats.clone(),
     }));
+
+    let (ota_tx, mut ota_rx) = mpsc::channel::<edge_agent::ota::Update>(1);
+    if cfg.ota.enabled() {
+        let client = edge_agent::ota::OtaClient::new(
+            cfg.ota.clone(),
+            &cfg.store_url,
+            gateway_id,
+            token.clone(),
+            cfg.uplink.ca_file.as_deref(),
+            ota_tx,
+        )?;
+        tokio::spawn(client.run());
+    } else {
+        drop(ota_tx);
+    }
 
     let mut pipeline = Pipeline::new(
         gateway_id,
@@ -176,20 +200,28 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    tokio::pin!(stop);
+    tokio::pin!(report);
     let result = if args.simulate {
-        let sc = sim::SimConfig {
+        let mut sim = sim::Sim::new(sim::SimConfig {
             can_rate_hz: args.sim_rate,
             incident_span_s: args.sim_incident_secs,
             seed: args.sim_seed,
             ring_fill_pct: args.sim_ring_fill,
-        };
-        tokio::select! {
-            r = sim::run(sc, &mut pipeline) => r,
-            _ = stop => Ok(()),
-            _ = report => Ok(()),
+        });
+        loop {
+            tokio::select! {
+                r = sim.run(&mut pipeline) => break r,
+                Some(u) = ota_rx.recv() => {
+                    let out = apply_simulated(&u, &mut pipeline);
+                    let _ = u.reply.send(out);
+                }
+                _ = &mut stop => break Ok(()),
+                _ = &mut report => break Ok(()),
+            }
         }
     } else {
-        run_probes(&cfg, &mut pipeline, stop, report).await
+        run_probes(&cfg, &base_cfg, &mut pipeline, stop, report, &mut ota_rx).await
     };
     if let Err(e) = &result {
         tracing::error!("{e:#}");
@@ -214,28 +246,168 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
+/// OTA in `--simulate` mode: rules are checked and the shedding part takes
+/// effect; a probe object is checked and "loaded" by starting a new epoch.
+fn apply_simulated(u: &edge_agent::ota::Update, pipeline: &mut Pipeline) -> edge_agent::ota::Outcome {
+    use edge_agent::config::PolicyMapEntry;
+    use edge_agent::ota::Outcome;
+    let mut detail = Vec::new();
+    if let Some(r) = &u.rules {
+        if let Err(e) = r.policies.iter().try_for_each(|p| p.to_map_entry().map(drop)) {
+            return Outcome::Failed(format!("rules: {e:#}"));
+        }
+        pipeline.shedder.set_critical(r.critical_can_ids.iter().copied());
+        detail.push(rules_summary(r));
+    }
+    let mut epoch = None;
+    if let Some(p) = &u.probes {
+        if let Err(e) = std::fs::read(p).map_err(anyhow::Error::from).and_then(|b| edge_agent::ota::check_bpf_object(&b)) {
+            return Outcome::Failed(format!("probes: {e:#}"));
+        }
+        match pipeline.new_epoch() {
+            Ok(e) => epoch = Some(e),
+            Err(e) => return Outcome::Failed(format!("starting a new epoch: {e}")),
+        }
+        detail.push(format!("probes switched (simulated), epoch {}", pipeline.epoch()));
+    }
+    Outcome::Applied { epoch, detail: detail.join("; ") }
+}
+
+fn rules_summary(r: &edge_common::ota::RulesBundle) -> String {
+    format!(
+        "rules: {} policies, {} connect destinations, {} critical CAN ids",
+        r.policies.len(),
+        r.connect_allow.len(),
+        r.critical_can_ids.len()
+    )
+}
+
 #[cfg(feature = "ebpf")]
 async fn run_probes(
     cfg: &Config,
+    base_cfg: &Config,
     pipeline: &mut Pipeline,
-    stop: impl std::future::Future<Output = ()>,
-    report: impl std::future::Future<Output = ()>,
+    mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    mut report: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ota_rx: &mut mpsc::Receiver<edge_agent::ota::Update>,
 ) -> anyhow::Result<()> {
-    let probes = edge_agent::probes::Probes::load(cfg)?;
+    use edge_agent::ota::Outcome;
+    use edge_agent::probes::Probes;
+    use tokio::time::Instant;
+
+    /// New probes on probation.
+    struct Pending {
+        deadline: Instant,
+        flowing: bool,
+        events_at: u64,
+        epoch: u32,
+        prev: Config,
+        detail: String,
+        reply: tokio::sync::oneshot::Sender<Outcome>,
+    }
+
+    let mut active = cfg.clone();
+    let mut probes = match Probes::load(&active) {
+        Ok(p) => p,
+        Err(e) if active.probes.path != base_cfg.probes.path => {
+            tracing::error!("probes from the OTA bundle failed to load ({e:#}); using {}", base_cfg.probes.path.display());
+            active.probes.path = base_cfg.probes.path.clone();
+            Probes::load(&active)?
+        }
+        Err(e) => return Err(e),
+    };
     let every = Duration::from_millis(cfg.probes.stats_interval_ms);
-    tokio::select! {
-        r = probes.run(pipeline, every) => r,
-        _ = stop => Ok(()),
-        _ = report => Ok(()),
+    let health = Duration::from_secs(cfg.ota.health_secs.max(1));
+    let mut pending: Option<Pending> = None;
+    loop {
+        let deadline = pending.as_ref().map(|p| p.deadline);
+        tokio::select! {
+            r = probes.run(pipeline, every) => return r,
+            _ = &mut stop => return Ok(()),
+            _ = &mut report => return Ok(()),
+            Some(u) = ota_rx.recv(), if pending.is_none() => {
+                let mut next = active.clone();
+                let mut detail = Vec::new();
+                if let Some(r) = &u.rules {
+                    edge_agent::ota::apply_rules_to_config(r, &mut next);
+                    detail.push(rules_summary(r));
+                }
+                match &u.probes {
+                    None => match probes.apply_rules(&next.policies, &next.connect_allow) {
+                        Ok(()) => {
+                            pipeline.shedder.set_critical(next.shedding.critical_can_ids.iter().copied());
+                            active = next;
+                            let _ = u.reply.send(Outcome::Applied { epoch: None, detail: detail.join("; ") });
+                        }
+                        Err(e) => {
+                            let _ = u.reply.send(Outcome::Failed(format!("rules: {e:#}")));
+                        }
+                    },
+                    Some(path) => {
+                        next.probes.path = path.clone();
+                        match Probes::load(&next) {
+                            Err(e) => {
+                                let _ = u.reply.send(Outcome::Failed(format!("loading the new probes: {e:#}")));
+                            }
+                            Ok(new) => {
+                                // Make before break: the new probes are attached
+                                // already; drain the old ring, then detach it.
+                                let flowing = pipeline.last_event_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+                                probes.drain_now(pipeline)?;
+                                drop(std::mem::replace(&mut probes, new));
+                                let epoch = pipeline.new_epoch()?;
+                                pipeline.shedder.set_critical(next.shedding.critical_can_ids.iter().copied());
+                                tracing::info!(version = u.version, epoch, "switched to new probes; checking they deliver events");
+                                detail.push(format!("probes switched, epoch {epoch}"));
+                                let prev = std::mem::replace(&mut active, next);
+                                pending = Some(Pending {
+                                    deadline: Instant::now() + health,
+                                    flowing,
+                                    events_at: pipeline.events_in,
+                                    epoch,
+                                    prev,
+                                    detail: detail.join("; "),
+                                    reply: u.reply,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                let p = pending.take().unwrap();
+                if !p.flowing || pipeline.events_in > p.events_at {
+                    let _ = p.reply.send(Outcome::Applied { epoch: Some(p.epoch), detail: p.detail });
+                    continue;
+                }
+                let why = format!("the new probes delivered no events in {} s", health.as_secs());
+                match Probes::load(&p.prev) {
+                    Ok(old) => {
+                        probes.drain_now(pipeline)?;
+                        drop(std::mem::replace(&mut probes, old));
+                        let epoch = pipeline.new_epoch()?;
+                        pipeline.shedder.set_critical(p.prev.shedding.critical_can_ids.iter().copied());
+                        active = p.prev;
+                        tracing::warn!(epoch, "{why}: previous probes restored");
+                        let _ = p.reply.send(Outcome::RolledBack(format!("{why}; previous probes restored (epoch {epoch})")));
+                    }
+                    Err(e) => {
+                        let _ = p.reply.send(Outcome::RolledBack(format!("{why}, and the previous probes failed to load ({e:#}); keeping the new ones")));
+                    }
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(feature = "ebpf"))]
 async fn run_probes(
     _: &Config,
+    _: &Config,
     _: &mut Pipeline,
-    _: impl std::future::Future<Output = ()>,
-    _: impl std::future::Future<Output = ()>,
+    _: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    _: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    _: &mut mpsc::Receiver<edge_agent::ota::Update>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("built without the `ebpf` feature: use --simulate")
 }

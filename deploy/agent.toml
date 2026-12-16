@@ -44,6 +44,17 @@ keepalive_ns = 100000000
 # CAN keys that are never compressed (bit 31 set = 29-bit extended id).
 critical_can_ids = [0x123, 0x98FF00FE]
 
+[ota]
+# Over-the-air updates of rules and probes, signed offline with `edge-ota`
+# and served by the store (--ota-dir). Without a public key OTA is off.
+# public_key = "<hex from the .pub file of edge-ota keygen>"
+# Store base URL; default derived from a ws:// or wss:// store_url.
+# url = "https://twin.example.internal:7070"
+poll_secs = 60
+dir = "/var/lib/edge-agent/ota"
+# New probes must deliver events within this many seconds, or the previous ones come back.
+health_secs = 15
+
 [wal]
 dir = "/var/lib/edge-agent/wal"
 segment_bytes = 65536

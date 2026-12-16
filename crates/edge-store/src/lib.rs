@@ -2,6 +2,7 @@
 pub mod log;
 pub mod mqttsn;
 pub mod notify;
+pub mod ota;
 pub mod partition;
 pub mod server;
 pub mod snapshots;

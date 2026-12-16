@@ -11,6 +11,8 @@ default = []
 std = ["dep:serde", "dep:crc32fast", "dep:hmac", "dep:sha2"]
 # `aya::Pod` impls so the agent can write the shared map value types.
 aya = ["std", "dep:aya"]
+# Signed over-the-air update manifests (agent and store).
+ota = ["std", "dep:ed25519-dalek", "dep:serde_json"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
@@ -18,6 +20,8 @@ aya = { version = "0.16", optional = true, default-features = false }
 crc32fast = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
+ed25519-dalek = { version = "2", optional = true }
+serde_json = { workspace = true, optional = true }
 
 [lib]
 path = "src/lib.rs"

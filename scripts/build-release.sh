@@ -34,7 +34,7 @@ for arch in $TARGETS; do
   stage="$DIST/$name"
   rm -rf "$stage"
   mkdir -p "$stage/bin" "$stage/lib/edge-agent" "$stage/etc/edge-agent" "$stage/etc/edge-twin" "$stage/systemd"
-  cp "target/$triple/release/edge-agent" "target/$triple/release/edge-store" "$stage/bin/"
+  cp "target/$triple/release/edge-agent" "target/$triple/release/edge-store" "target/$triple/release/edge-ota" "$stage/bin/"
   cp probes/target/bpfel-unknown-none/release/edge-probes "$stage/lib/edge-agent/edge-probes"
   cp deploy/agent.toml "$stage/etc/edge-agent/agent.toml"
   cp deploy/twin/gateway.dbc deploy/twin/rules.json "$stage/etc/edge-twin/"

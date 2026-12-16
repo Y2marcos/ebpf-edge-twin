@@ -7,6 +7,11 @@
 #   docker compose up --build
 #   open http://localhost:7070          (fleet view: /#fleet, Prometheus metrics: /metrics)
 #
+# Over-the-air rules update to every gateway (signed with the demo key):
+#
+#   docker compose exec store edge-ota publish --key /etc/edge-demo/ota-demo.key \
+#     --dir /data/ota --rules /etc/edge-demo/ota-rules.toml --notes "demo rules"
+#
 # The tokens in deploy/demo are for this demo only.
 services:
   store:
@@ -22,6 +27,7 @@ services:
       - --rules=/etc/edge-twin/rules.json
       - --alerts=/etc/edge-demo/alerts.toml
       - --retain-bytes=1G
+      - --ota-dir=/data/ota
     ports:
       - "7070:7070"
     volumes:

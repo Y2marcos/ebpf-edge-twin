@@ -62,6 +62,11 @@ pub struct Shedder {
 }
 
 impl Shedder {
+    /// Replace the CAN keys that are never shed (OTA rules).
+    pub fn set_critical(&mut self, ids: impl IntoIterator<Item = u32>) {
+        self.cfg.critical_can_ids = ids.into_iter().collect();
+    }
+
     pub fn new(cfg: ShedConfig) -> Self {
         Self { cfg, fill_high: false, window_start: None, window_frames: 0, rate_hz: 0, last: HashMap::new(), shed: 0 }
     }

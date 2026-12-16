@@ -3,3 +3,4 @@
 /data
 *.seg
 /dist
+deploy/demo/ci-probes.o

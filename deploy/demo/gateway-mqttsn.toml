@@ -9,3 +9,12 @@ mqttsn_max_datagram = 1400
 [wal]
 dir = "/var/lib/edge-agent/wal"
 fsync = false
+
+[ota]
+# Demo key (deploy/demo/ota-demo.key signs the demo bundles).
+public_key = "811fe1a403cf53bf16c4ebc3cd555c9de368916a509034e811a2c9cfe19f4793"
+# MQTT-SN carries no HTTP: name the store for OTA.
+url = "http://store:7070"
+poll_secs = 5
+dir = "/var/lib/edge-agent/ota"
+health_secs = 5

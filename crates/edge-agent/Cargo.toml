@@ -17,7 +17,7 @@ default = ["ebpf"]
 ebpf = ["dep:aya", "edge-common/aya"]
 
 [dependencies]
-edge-common = { workspace = true, features = ["std"] }
+edge-common = { workspace = true, features = ["std", "ota"] }
 anyhow = { workspace = true }
 aya = { version = "0.16", optional = true }
 clap = { workspace = true }

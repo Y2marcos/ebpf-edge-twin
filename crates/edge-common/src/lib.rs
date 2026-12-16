@@ -325,6 +325,9 @@ pub mod mqttsn;
 #[cfg(feature = "std")]
 pub mod synth;
 
+#[cfg(feature = "ota")]
+pub mod ota;
+
 #[cfg(feature = "std")]
 pub use wire::{Batch, BatchHeader, EventKey, StoredEvent};
 

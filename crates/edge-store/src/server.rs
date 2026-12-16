@@ -28,6 +28,8 @@ pub struct Store {
     tokens: Option<BTreeMap<u64, Vec<u8>>>,
     pub(crate) counters: Counters,
     notifier: Option<crate::notify::Notifier>,
+    ota: Option<crate::ota::OtaRepo>,
+    ota_status: Mutex<crate::ota::OtaStatus>,
 }
 
 /// Store-wide counters for /metrics.
@@ -189,14 +191,22 @@ impl Store {
             }
         }
         Ok(Self {
-            root,
             cfg,
             parts: Mutex::new(parts),
             latency: Mutex::default(),
             tokens: None,
             counters: Counters::default(),
             notifier: None,
+            ota: None,
+            ota_status: Mutex::new(crate::ota::OtaStatus::open(&root)),
+            root,
         })
+    }
+
+    /// Serve over-the-air bundles from this directory.
+    pub fn with_ota(mut self, repo: crate::ota::OtaRepo) -> Self {
+        self.ota = Some(repo);
+        self
     }
 
     /// Send live alerts to Slack, webhooks or email.
@@ -365,6 +375,10 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/api/gateways/{gw}/explain", get(explain_alert))
         .route("/api/gateways/{gw}/counterfactual", post(run_counterfactual))
         .route("/api/notify", get(notify_status))
+        .route("/api/ota", get(ota_overview))
+        .route("/api/ota/{gw}/manifest", get(ota_manifest))
+        .route("/api/ota/{gw}/status", post(ota_report))
+        .route("/api/ota/files/{version}/{file}", get(ota_file))
         .route("/api/notify/test", post(notify_test))
         .with_state(store)
 }
@@ -808,6 +822,8 @@ struct FleetGateway {
     /// First event index still stored, and events removed by retention.
     first_index: u64,
     dropped_events: u64,
+    /// Latest over-the-air update report.
+    ota: Option<edge_common::ota::OtaReport>,
 }
 
 /// Health and loss counters of every gateway, for the fleet view.
@@ -916,6 +932,7 @@ async fn fleet(State(s): State<AppState>) -> Result<Json<Vec<FleetGateway>>, Api
                 disk_budget_bytes: s.cfg.retention.max_bytes,
                 first_index: p.log.first_index(),
                 dropped_events: p.retention.dropped_events,
+                ota: s.ota_status.lock().unwrap().reports.get(&format!("{id:016x}")).cloned(),
             });
         }
         Ok(out)
@@ -996,6 +1013,70 @@ async fn explain_alert(
     })
     .await?;
     Ok(Json(res))
+}
+
+fn ota_repo(s: &Store) -> Result<&crate::ota::OtaRepo, ApiError> {
+    s.ota.as_ref().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no --ota-dir configured".into()))
+}
+
+#[derive(Serialize)]
+struct OtaOverview {
+    bundles: Vec<crate::ota::BundleInfo>,
+    /// Latest report of each gateway.
+    gateways: BTreeMap<String, edge_common::ota::OtaReport>,
+}
+
+async fn ota_overview(State(s): State<AppState>) -> Result<Json<OtaOverview>, ApiError> {
+    let gateways = s.ota_status.lock().unwrap().reports.clone();
+    let bundles = match &s.ota {
+        Some(_) => tokio::task::spawn_blocking(move || ota_repo(&s).map(|r| r.bundles().iter().map(Into::into).collect()))
+            .await??,
+        None => Vec::new(),
+    };
+    Ok(Json(OtaOverview { bundles, gateways }))
+}
+
+/// Newest signed bundle for this gateway (204 when there is none).
+async fn ota_manifest(State(s): State<AppState>, Path(gw): Path<String>) -> Result<Response, ApiError> {
+    let gw = parse_gw(&gw)?;
+    let b = tokio::task::spawn_blocking(move || ota_repo(&s).map(|r| r.latest_for(gw))).await??;
+    Ok(match b {
+        Some(b) => Json(b.signed).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
+}
+
+async fn ota_file(State(s): State<AppState>, Path((version, file)): Path<(u64, String)>) -> Result<Response, ApiError> {
+    let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        ota_repo(&s)?.file(version, &file).map_err(|e| ApiError(StatusCode::NOT_FOUND, e.to_string()))
+    })
+    .await??;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
+}
+
+/// A gateway reports the outcome of an update, signed with its token.
+async fn ota_report(
+    State(s): State<AppState>,
+    Path(gw): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ApiError> {
+    let id = parse_gw(&gw)?;
+    if let Some(tokens) = &s.tokens {
+        let key = tokens.get(&id).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "unknown gateway".into()))?;
+        let mac = headers.get(edge_common::ota::MAC_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !edge_common::ota::verify_body_mac(key, &body, mac) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "bad signature".into()));
+        }
+    }
+    let r: edge_common::ota::OtaReport =
+        serde_json::from_slice(&body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if parse_gw(&r.gateway)? != id {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "report is for another gateway".into()));
+    }
+    tracing::info!(gateway = %r.gateway, version = r.version, state = ?r.state, detail = %r.detail, "OTA report");
+    s.ota_status.lock().unwrap().record(r)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn notify_status(State(s): State<AppState>) -> Result<Json<crate::notify::NotifyStatus>, ApiError> {

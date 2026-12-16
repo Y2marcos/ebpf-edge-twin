@@ -44,6 +44,8 @@ pub struct Pipeline {
     last_marker: Option<Instant>,
     pub events_in: u64,
     pub batches_out: u64,
+    /// When the last event arrived from the kernel (or simulator).
+    pub last_event_at: Option<Instant>,
 }
 
 impl Pipeline {
@@ -71,7 +73,24 @@ impl Pipeline {
             last_marker: None,
             events_in: 0,
             batches_out: 0,
+            last_event_at: None,
         }
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Start a new epoch (after switching probes: sequence ids restart).
+    /// Everything of the old epoch is sealed first.
+    pub fn new_epoch(&mut self) -> std::io::Result<u32> {
+        self.flush()?;
+        let e = self.wal.lock().unwrap().next_epoch()?;
+        self.epoch = e;
+        self.max_ts = 0;
+        self.reported = (0, 0, 0);
+        self.kernel = KernelStats::default();
+        Ok(e)
     }
 
     pub fn set_kernel_stats(&mut self, k: KernelStats) {
@@ -85,6 +104,7 @@ impl Pipeline {
 
     pub fn push(&mut self, ev: TelemetryEvent) -> std::io::Result<()> {
         self.events_in += 1;
+        self.last_event_at = Some(Instant::now());
         if !self.shedder.admit(&ev) {
             return Ok(());
         }

@@ -1,0 +1,10 @@
+# Rules bundle for the demo (edge-ota publish --rules): replaces the
+# gateways' syscall policies, connect allowlist and critical CAN ids.
+connect_allow = ["10.0.0.1", "10.0.0.2"]
+critical_can_ids = [0x123, 0x1A0]
+
+[[policies]]
+comm = "can-bridge"
+uid = 1001
+check_connect = true
+syscalls = ["read", "write", "close", "openat", "fstat", "mmap", "munmap", "brk", "socket", "connect", "sendto", "recvfrom", "epoll_pwait", "futex", "clock_gettime", "exit_group"]

@@ -1,7 +1,7 @@
 //! Loading and attaching the eBPF probes, and the async ring-buffer drain.
 
 use crate::btf;
-use crate::config::Config;
+use crate::config::{Config, PolicyConfig, PolicyMapEntry};
 use crate::pipeline::{KernelStats, Pipeline};
 use anyhow::Context;
 use aya::maps::{Array, HashMap as BpfHashMap, MapData, RingBuf};
@@ -14,8 +14,9 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 pub struct Probes {
-    /// Keeps programs, links and the remaining maps alive.
-    _ebpf: Ebpf,
+    /// Keeps programs, links and the remaining maps alive; rules are updated
+    /// in its maps while it runs.
+    ebpf: Ebpf,
     ring: AsyncFd<RingBuf<MapData>>,
     stats: Array<MapData, u64>,
 }
@@ -46,34 +47,9 @@ impl Probes {
             let mut m: Array<_, SkbLayout> = Array::try_from(ebpf.map_mut("SKB_LAYOUT").context("SKB_LAYOUT map")?)?;
             m.set(0, &layout, 0)?;
         }
-        {
-            let mut m: BpfHashMap<_, CommKey, SyscallPolicy> =
-                BpfHashMap::try_from(ebpf.map_mut("POLICY").context("POLICY map")?)?;
-            for p in &cfg.policies {
-                let (k, v) = p.to_map_entry()?;
-                m.insert(&k, &v, 0)?;
-                tracing::info!(comm = %p.comm, "syscall policy loaded");
-            }
-        }
-        {
-            let mut v4: BpfHashMap<_, u32, u8> = BpfHashMap::try_from(ebpf.map_mut("CONNECT_ALLOW").context("CONNECT_ALLOW map")?)?;
-            for ip in &cfg.connect_allow {
-                // IPv4-mapped IPv6 destinations are checked against the IPv4 list.
-                let v = match ip {
-                    IpAddr::V4(a) => Some(*a),
-                    IpAddr::V6(a) => a.to_ipv4_mapped(),
-                };
-                if let Some(a) = v {
-                    v4.insert(&u32::from_ne_bytes(a.octets()), &1, 0)?;
-                }
-            }
-            let mut v6: BpfHashMap<_, [u8; 16], u8> =
-                BpfHashMap::try_from(ebpf.map_mut("CONNECT_ALLOW6").context("CONNECT_ALLOW6 map")?)?;
-            for ip in &cfg.connect_allow {
-                if let IpAddr::V6(a) = ip {
-                    v6.insert(&a.octets(), &1, 0)?;
-                }
-            }
+        write_rules(&mut ebpf, &cfg.policies, &cfg.connect_allow)?;
+        for p in &cfg.policies {
+            tracing::info!(comm = %p.comm, "syscall policy loaded");
         }
 
         // 2. Attach.
@@ -112,7 +88,18 @@ impl Probes {
         // SAFETY: the ring buffer owns its map fd, which stays open and unchanged
         // until the AsyncFd (and with it the RingBuf) is dropped.
         let ring = unsafe { AsyncFd::register(ring) }.map_err(std::io::Error::from)?;
-        Ok(Self { _ebpf: ebpf, ring, stats })
+        Ok(Self { ebpf, ring, stats })
+    }
+
+    /// Drain what is in the ring buffer now (before switching probes).
+    pub fn drain_now(&mut self, pipeline: &mut Pipeline) -> std::io::Result<()> {
+        drain(self.ring.get_mut(), pipeline)
+    }
+
+    /// Replace the syscall policies and the connect allowlist of the running
+    /// probes (no reload, no gap in auditing).
+    pub fn apply_rules(&mut self, policies: &[PolicyConfig], connect_allow: &[IpAddr]) -> anyhow::Result<()> {
+        write_rules(&mut self.ebpf, policies, connect_allow)
     }
 
     pub fn kernel_stats(&self) -> anyhow::Result<KernelStats> {
@@ -126,7 +113,8 @@ impl Probes {
 
     /// Drain the ring buffer forever. The task sleeps in epoll until the kernel
     /// signals new records, so an idle bus costs no CPU.
-    pub async fn run(mut self, pipeline: &mut Pipeline, stats_every: Duration) -> anyhow::Result<()> {
+    /// Cancel-safe: dropping the future between wakeups loses nothing.
+    pub async fn run(&mut self, pipeline: &mut Pipeline, stats_every: Duration) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(stats_every.min(Duration::from_millis(20)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_stats = std::time::Instant::now();
@@ -147,6 +135,63 @@ impl Probes {
             pipeline.tick()?;
         }
     }
+}
+
+/// Make the POLICY and CONNECT_ALLOW maps hold exactly these rules. Every
+/// rule is resolved first, so a bad one changes nothing; new entries are
+/// written before stale ones are removed, so no service goes unaudited.
+fn write_rules(ebpf: &mut Ebpf, policies: &[PolicyConfig], connect_allow: &[IpAddr]) -> anyhow::Result<()> {
+    let entries: Vec<(CommKey, SyscallPolicy)> = policies.iter().map(|p| p.to_map_entry()).collect::<Result<_, _>>()?;
+    // IPv4-mapped IPv6 destinations are checked against the IPv4 list.
+    let v4: Vec<u32> = connect_allow
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(a) => Some(*a),
+            IpAddr::V6(a) => a.to_ipv4_mapped(),
+        })
+        .map(|a| u32::from_ne_bytes(a.octets()))
+        .collect();
+    let v6: Vec<[u8; 16]> = connect_allow
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V6(a) => Some(a.octets()),
+            _ => None,
+        })
+        .collect();
+    {
+        let mut m: BpfHashMap<_, CommKey, SyscallPolicy> =
+            BpfHashMap::try_from(ebpf.map_mut("POLICY").context("POLICY map")?)?;
+        let stale: Vec<CommKey> =
+            m.keys().filter_map(Result::ok).filter(|k| !entries.iter().any(|(e, _)| e.comm == k.comm)).collect();
+        for (k, v) in &entries {
+            m.insert(k, v, 0)?;
+        }
+        for k in stale {
+            m.remove(&k)?;
+        }
+    }
+    {
+        let mut m: BpfHashMap<_, u32, u8> = BpfHashMap::try_from(ebpf.map_mut("CONNECT_ALLOW").context("CONNECT_ALLOW map")?)?;
+        let stale: Vec<u32> = m.keys().filter_map(Result::ok).filter(|k| !v4.contains(k)).collect();
+        for a in &v4 {
+            m.insert(a, &1u8, 0)?;
+        }
+        for k in stale {
+            m.remove(&k)?;
+        }
+    }
+    {
+        let mut m: BpfHashMap<_, [u8; 16], u8> =
+            BpfHashMap::try_from(ebpf.map_mut("CONNECT_ALLOW6").context("CONNECT_ALLOW6 map")?)?;
+        let stale: Vec<[u8; 16]> = m.keys().filter_map(Result::ok).filter(|k| !v6.contains(k)).collect();
+        for a in &v6 {
+            m.insert(a, &1u8, 0)?;
+        }
+        for k in stale {
+            m.remove(&k)?;
+        }
+    }
+    Ok(())
 }
 
 fn drain(ring: &mut RingBuf<MapData>, pipeline: &mut Pipeline) -> std::io::Result<()> {

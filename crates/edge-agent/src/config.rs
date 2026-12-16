@@ -26,6 +26,8 @@ pub struct Config {
     pub policies: Vec<PolicyConfig>,
     /// IPv4 and IPv6 destinations audited services may `connect()` to.
     pub connect_allow: Vec<IpAddr>,
+    /// Over-the-air updates of probes and rules.
+    pub ota: crate::ota::OtaConfig,
 }
 
 impl Default for Config {
@@ -40,6 +42,7 @@ impl Default for Config {
             wal: WalConfig::default(),
             policies: Vec::new(),
             connect_allow: Vec::new(),
+            ota: crate::ota::OtaConfig::default(),
         }
     }
 }
@@ -151,30 +154,18 @@ impl Default for BatchConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicyConfig {
-    /// Task comm (first 15 bytes of the executable name).
-    pub comm: String,
-    /// Expected UID; any UID if omitted.
-    pub uid: Option<u32>,
-    /// Allowed syscalls, by name ("read") or number. Names use the agent's
-    /// own architecture, which is the gateway's.
-    pub syscalls: Vec<SyscallRef>,
-    /// Check `connect()` destinations against `connect_allow`.
-    #[serde(default)]
-    pub check_connect: bool,
+/// Syscall policy of one service (`[[policies]]`); OTA rule bundles use the
+/// same shape.
+pub type PolicyConfig = edge_common::ota::PolicySpec;
+pub use edge_common::ota::SyscallRef;
+
+/// Turning a policy into its BPF map entry (names resolved for this CPU).
+pub trait PolicyMapEntry {
+    fn to_map_entry(&self) -> anyhow::Result<(CommKey, SyscallPolicy)>;
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum SyscallRef {
-    Nr(u32),
-    Name(String),
-}
-
-impl PolicyConfig {
-    pub fn to_map_entry(&self) -> anyhow::Result<(CommKey, SyscallPolicy)> {
+impl PolicyMapEntry for PolicyConfig {
+    fn to_map_entry(&self) -> anyhow::Result<(CommKey, SyscallPolicy)> {
         if self.comm.is_empty() || self.comm.len() > 15 {
             bail!("policy comm '{}' must be 1..=15 bytes", self.comm);
         }

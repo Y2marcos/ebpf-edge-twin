@@ -162,6 +162,7 @@ let tlHits = [], view = "twin", cfRep = null, cfHits = {base: [], cand: []}, cfH
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const fmtN = (n) => Number(n).toLocaleString();
+const OTA_STATE = {applied: "applied", failed: "failed", rolled_back: "rolled back", rejected: "rejected"};
 const fmtBytes = (b) => { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return `${b < 10 && i ? b.toFixed(1) : Math.round(b)} ${u[i]}`; };
 const hex = (n, w = 3) => "0x" + (n >>> 0).toString(16).toUpperCase().padStart(w, "0");
 const canKey = (k) => (k & 0x80000000) ? hex(k & 0x1FFFFFFF, 8) + " ext" : hex(k);
@@ -558,6 +559,7 @@ async function renderFleet() {
       <div class="sub">Kernel drops</div><ul>${drops}</ul>
       ${g.active.length ? `<div class="sub">Active now</div><ul>${g.active.map((a) => `<li class="warn">${esc(a)}</li>`).join("")}</ul>` : ""}
       ${last ? `<div class="sub">Last alert</div><div>${last[0]} <span class="dim">${last[1]}</span></div>` : ""}
+      ${g.ota ? `<div class="sub">Over-the-air update</div><div><span class="${g.ota.state === "applied" ? "okc" : "bad"}">v${g.ota.version} ${OTA_STATE[g.ota.state] || g.ota.state}</span> <span class="dim">${esc(g.ota.detail)}${g.ota.running_version !== g.ota.version ? ` · running v${g.ota.running_version}` : ""}</span></div>` : ""}
     </div>`;
   }).join("");
   document.querySelectorAll("canvas[data-spark]").forEach((c) => {

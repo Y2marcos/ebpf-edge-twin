@@ -64,6 +64,10 @@ struct Args {
     /// deploy/alerts.example.toml.
     #[arg(long)]
     alerts: Option<PathBuf>,
+    /// Serve over-the-air bundles (probes and rules) published here with
+    /// `edge-ota publish`.
+    #[arg(long)]
+    ota_dir: Option<PathBuf>,
     /// How often packing and retention run, in seconds.
     #[arg(long, default_value_t = 10)]
     maintain_secs: u64,
@@ -105,6 +109,11 @@ async fn main() -> anyhow::Result<()> {
             store = store.with_tokens(t);
         }
         None => tracing::warn!("no --tokens file: any client can write to the store"),
+    }
+    if let Some(d) = &args.ota_dir {
+        let repo = edge_store::ota::OtaRepo::open(d).with_context(|| format!("opening {}", d.display()))?;
+        tracing::info!(dir = %d.display(), bundles = repo.bundles().len(), "serving OTA bundles");
+        store = store.with_ota(repo);
     }
     if let Some(p) = &args.alerts {
         let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
