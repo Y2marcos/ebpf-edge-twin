@@ -4,7 +4,7 @@
 //! * [`replay`] adds snapshots, sub-second seeking, scrubbing and
 //!   counterfactual replay against modified rules.
 //! * [`dbc`] decodes CAN signals from a DBC file.
-//! * [`explain`] turns the onsets recorded with every alert into root-cause
+//! * [`explain()`] turns the onsets recorded with every alert into root-cause
 //!   hints.
 //!
 //! The crate does no I/O and never reads a clock; storage is behind the

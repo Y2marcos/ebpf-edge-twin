@@ -682,7 +682,7 @@ pub fn alert_identity(ev: &edge_common::TelemetryEvent) -> (String, u32) {
 }
 
 /// Render the `sockaddr` captured for a denied connect as "ip:port" or
-/// "[ipv6]:port".
+/// `[ipv6]:port`.
 pub fn sockaddr_to_string(ev: &edge_common::TelemetryEvent) -> Option<String> {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     let sa = &ev.payload[alert_payload::SOCKADDR..alert_payload::SOCKADDR + alert_payload::SOCKADDR_LEN];

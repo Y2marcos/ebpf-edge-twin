@@ -1,0 +1,16 @@
+# Validation and benchmarks
+
+| Metric | Target | Measured here | How |
+|---|---|---|---|
+| Time-travel seek speed | < 150 ms to any timestamp in a 1M-event trace | In memory: p50 2.4 ms, p99 5.2 ms, max 5.5 ms. On-disk store, plain segments: p50 2.75 ms, p99 5.89 ms, max 7.37 ms. LZ4-packed segments: p50 4.38 ms, p99 9.14 ms, max 10.40 ms | `cargo run --release -p edge-twin --example seek_bench`; `cargo run --release -p edge-store --example seek_bench_file` (500 random timestamps, cold cursor each time, snapshot every 10,000 events; build VM with other work running) |
+| Determinism | Snapshot path equals full replay | Equal digests at 40 random points and at the end of a 1M-event trace | `tests/replay.rs`, `seek_bench` |
+| Replay throughput | n/a | 2.0 M events/s from genesis, with the learned detectors on | `seek_bench` |
+| Event drop rate | 0% ring-buffer drops under burst | 0 reserve failures and contiguous sequence ids, including 4,000 CAN frames and drop bursts in CI | `STATS` map, twin `KernelLoss` and `SequenceGap` alerts, `scripts/kernel-test.sh` |
+| Delivery | Exactly once, in order | Exactly once and in order over WebSocket with a mid-stream cut, and over MQTT-SN with 5% loss each way plus reordering | `crates/edge-agent/tests/partition.rs` |
+| Twin sync latency | < 50 ms p99 LAN, < 250 ms LTE | Under 1 ms p99 on loopback with an idle host | `GET /api/metrics`; LAN and LTE need the real network |
+| Gateway CPU overhead | < 3% of one core at 10,000 frames/s | 1.31% to 2.39% of one core on GitHub runners (x86_64, Linux 7.0), varying between runs with the runner's CPU: agent 0.96% to 1.66%, BPF programs 0.34% to 0.73% (137 to 294 ns per run). Not yet measured on a CM4 or i.MX8, whose cores are slower | `scripts/bench-overhead.sh` (CI job `overhead`, fails above 3%): agent CPU from `/proc/<pid>/stat`, BPF run time from the kernel's statistics with `kernel.bpf_stats_enabled=1`. `scripts/bench-cpu.sh` does the same with `pidstat` and `bpftool` on a board where the agent already runs |
+| Storage | n/a | 104 bytes per event in the live segment; about 9 bytes per event in packed segments; packing takes about 120 ms per 262,144-event segment | `seek_bench_file`, `log.rs` and `partition.rs` tests |
+| Retention | Bounded disk per gateway, state preserved | The budget is kept, the state after the new first event is identical to before retention, and an interrupted retention is finished on restart | `partition.rs::retention_keeps_the_budget_and_the_state_after_the_base`, `log.rs` tests |
+| Root-cause hints | Point at where each fault began | All five scripted faults traced to their start (within 0.5 s for the slow coolant drift, within 2 ms for the others) | `tests/replay.rs::root_cause_hints_point_at_where_each_story_began` |
+| Over-the-air updates | Signed rules and probes, rollback | Applied in simulation and on a real kernel; forged and tampered bundles rejected; broken probes reported and the running ones kept | `crates/edge-agent/tests/ota.rs`, `scripts/kernel-ota-test.sh` (CI) |
+| Anomaly detection | Catch faults without hand-set limits, no false alarms | All four scripted faults caught once each, nothing else flagged (30 s, 300,000 events) | `tests/replay.rs::learned_baselines_catch_what_fixed_limits_miss` |

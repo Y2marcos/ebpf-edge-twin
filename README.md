@@ -1,8 +1,10 @@
 # eBPF Edge Gateway with a Time-Travel Digital Twin
 
-An embedded Linux gateway that captures SocketCAN traffic, silent kernel packet drops and out-of-policy syscalls with eBPF, survives uplink outages with a flash-safe write-ahead log, and streams everything over WebSocket or MQTT-SN to an event-sourced digital twin. The twin rebuilds the gateway's state at any past instant in a few milliseconds, learns what normal traffic looks like on each gateway and flags departures from it, and replays recorded incidents against modified detection rules side by side with production. A fleet view shows the health and loss counters of every gateway at once.
+An embedded Linux gateway that captures SocketCAN traffic, silent kernel packet drops and out-of-policy syscalls with eBPF, survives uplink outages with a flash-safe write-ahead log, and streams everything over WebSocket or MQTT-SN to an event-sourced digital twin. The twin rebuilds the gateway's state at any past instant in a few milliseconds, learns what normal traffic looks like on each gateway and flags departures from it, points at where each incident began, and replays recorded incidents against modified detection rules side by side with production. A fleet view shows the health, loss counters and disk use of every gateway at once. Alerts go to Slack, webhooks or email with their root-cause hint; the store keeps each gateway within a disk budget with LZ4-packed segments; and new detection rules or eBPF probes reach the gateways over the air, signed offline, without a reflash.
 
 Everything is Rust. The kernel probes are written with [aya](https://aya-rs.dev) (`aya-ebpf`, `no_std`) and compiled to BPF bytecode on the build host, so the gateway's root filesystem needs no LLVM, clang, libbpf or kernel headers: just one agent binary, one BPF object and a kernel built with BTF.
+
+**Documentation:** the full documentation (quick start, architecture, operations, HTTP API and CLI reference, rustdoc) is an mdBook in [`docs/book`](docs/book/src/SUMMARY.md), built and link-checked in CI; see [Documentation](#documentation).
 
 Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI, and the repository has a Yocto layer and a Buildroot external tree for putting the agent into a board image. The gateway's monitoring overhead is measured in CI on every push: 1.3% to 2.4% of one core at 10,000 CAN frames/s, against a target of 3%.
 
@@ -25,8 +27,13 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 - [Layer 3: event store](#layer-3-event-store)
 - [Layer 4: digital twin](#layer-4-digital-twin)
 - [Anomaly detection](#anomaly-detection)
+- [Root-cause hints](#root-cause-hints)
+- [Retention and compaction](#retention-and-compaction)
+- [Alert notifications](#alert-notifications)
+- [Over-the-air updates of probes and rules](#over-the-air-updates-of-probes-and-rules)
 - [Fleet view](#fleet-view)
 - [Monitoring with Prometheus](#monitoring-with-prometheus)
+- [Documentation](#documentation)
 - [Screenshots](#screenshots)
 - [Validation and benchmarks](#validation-and-benchmarks)
 - [Design decisions and deviations from the original design](#design-decisions-and-deviations-from-the-original-design)
@@ -39,17 +46,18 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 | Component | Crate / path | What it does |
 |---|---|---|
 | Kernel probes | `probes/` (`edge-probes`, `no_std`, BPF target) | TC classifier on `can0`/`vcan0` for CAN and CAN FD frames, `tp_btf/kfree_skb` for drops with the exact `enum skb_drop_reason`, `raw_tp/sys_enter` for per-service syscall allowlists and IPv4/IPv6 `connect()` destination checks. One shared `BPF_MAP_TYPE_RINGBUF`. |
-| Shared types | `crates/edge-common` | `TelemetryEvent` (96 bytes, `#[repr(C)]`, no padding) and map value types used by both kernel and user space; portable little-endian wire codec with optional HMAC signatures; the MQTT-SN packet codec; a deterministic synthetic traffic generator. |
-| Edge agent | `crates/edge-agent` | Loads and attaches the probes, resolves kernel struct offsets from BTF, drains the ring buffer through Tokio `AsyncFd`, sheds load by CAN delta compression, writes batches to a bounded ring of preallocated 64 KiB WAL segments, and streams them over WebSocket (`ws://` or `wss://`) or MQTT-SN over UDP, signed with the gateway's token. Also has a `--simulate` mode. |
-| Event store | `crates/edge-store` | Per-gateway append-only log with strict `(epoch, ktime_ns, seq_id)` ordering, a reorder window backed by a crash journal, exactly-once and in-order batch application on any transport, periodic twin snapshots, a persistent index of every alert, per-gateway tokens, TLS, an MQTT-SN endpoint, Prometheus metrics, the HTTP/WebSocket API and the web UI (fleet view and per-gateway twin). |
-| Digital twin | `crates/edge-twin` | Pure state machine `S_t = f(S_{t-1}, E_t)`: DBC signal decoding with value tables, interface drop counters, process and connection tracking, syscall names per architecture, fixed-limit rules and learned-baseline anomaly detection. Snapshot + delta seeking, scrubbing, and counterfactual replay. No clocks, no I/O. |
+| Shared types | `crates/edge-common` | `TelemetryEvent` (96 bytes, `#[repr(C)]`, no padding) and map value types used by both kernel and user space; portable little-endian wire codec with optional HMAC signatures; the MQTT-SN packet codec; signed over-the-air manifests (Ed25519); a deterministic synthetic traffic generator. |
+| Edge agent | `crates/edge-agent` | Loads and attaches the probes, resolves kernel struct offsets from BTF, drains the ring buffer through Tokio `AsyncFd`, sheds load by CAN delta compression, writes batches to a bounded ring of preallocated 64 KiB WAL segments, and streams them over WebSocket (`ws://` or `wss://`) or MQTT-SN over UDP, signed with the gateway's token. Applies signed rule and probe updates over the air, with rollback. Also has a `--simulate` mode. |
+| Event store | `crates/edge-store` | Per-gateway segmented append-only log with strict `(epoch, ktime_ns, seq_id)` ordering, LZ4 packing of sealed segments and a per-gateway disk budget, a reorder window backed by a crash journal, exactly-once and in-order batch application on any transport, periodic twin snapshots, a persistent index of every alert, per-gateway tokens, TLS, an MQTT-SN endpoint, Prometheus metrics, alert notifications to Slack, webhooks and email, the over-the-air bundle server, the HTTP/WebSocket API and the web UI (fleet view and per-gateway twin). Also ships `edge-ota`, the bundle signing tool. |
+| Digital twin | `crates/edge-twin` | Pure state machine `S_t = f(S_{t-1}, E_t)`: DBC signal decoding with value tables, interface drop counters, process and connection tracking, syscall names per architecture, fixed-limit rules and learned-baseline anomaly detection, root-cause hints from the onset of every alert. Snapshot + delta seeking, scrubbing, and counterfactual replay. No clocks, no I/O. |
+| Documentation | `docs/book` | mdBook site: quick start, architecture, operations guides, HTTP API and CLI reference, with the workspace rustdoc under `api/`. |
 | Packaging | `scripts/build-release.sh`, `deploy/yocto`, `deploy/buildroot` | glibc 2.31 compatible release tarballs for x86_64 and aarch64 with the matching probe object, a Yocto layer and a Buildroot external tree. |
 
 ## Status: what has been verified, and where
 
 | Item | Result | Where |
 |---|---|---|
-| Workspace tests | 57 tests, all passing (`cargo test --workspace`) | Build VM and GitHub Actions |
+| Workspace tests | 71 tests, all passing (`cargo test --workspace`), clippy clean with `-D warnings` | Build VM and GitHub Actions |
 | Probes compile to BPF | Yes: nightly Rust + bpf-linker 0.13, BPF CPU v3. Stack: classifier 152 B, kfree_skb 32 B, sys_enter 440 B (limit 512 B) | Build VM and GitHub Actions |
 | Probes pass the verifier and attach | Yes, all four programs (`can_ingress`, `can_egress`, `kfree_skb`, `sys_enter`) | Linux 6.18 (Firecracker VM) and Linux 7.0.0-1020-azure (GitHub runner) |
 | SocketCAN capture | Yes, on `vcan0` in CI: standard, extended (EFF), remote (RTR) and CAN FD frames with exact ids and data, plus 2,000 `cangen` frames in each direction with none missing | Linux 7.0, job `kernel` in `.github/workflows/ci.yml` (`scripts/kernel-test.sh`) |
@@ -63,39 +71,50 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 | Docker Compose demo | Store plus three gateways (WebSocket, MQTT-SN, and one with a nearly full ring buffer), all with signed batches; the fleet API reports the loaded one as degraded and the others as ok | job `docker` in CI |
 | Gateway CPU overhead | 1.31% to 2.39% of one core at 10,000 CAN frames/s on `vcan0` for 30 s, depending on the runner (agent 0.96% to 1.66%, eBPF programs 0.34% to 0.73%); the job fails above 3% | job `overhead` in CI, x86_64 runner, Linux 7.0 |
 | arm64 release build | Agent and store cross-compiled for `aarch64-unknown-linux-gnu` against glibc 2.31; the arm64 agent runs end to end under `qemu-aarch64` (simulated traffic into the store, twin reports architecture `aarch64`) | job `release` in CI |
-| Seek speed, 1M events | p99 5.2 ms in memory, p99 6.1 ms from the on-disk store (target 150 ms) | Build VM |
+| Seek speed, 1M events | p99 5.2 ms in memory, p99 5.9 ms from plain on-disk segments, p99 9.1 ms from LZ4-packed segments (target 150 ms) | Build VM |
+| Storage and retention | 104 bytes per event in the live segment, about 9 in packed segments; with a disk budget the oldest segments are removed and the twin state at the new first event is kept, so every remaining event shows exactly as before; an interrupted retention is finished on restart | `log.rs` and `partition.rs` tests; demo store with 6M events |
+| Root-cause hints | All five scripted faults traced back to where they began (the coolant drift 2.2 s before its alert, the first spoofed frame, the last frame before a silence, the first drop of a burst, the `execve` before a denied `connect()`) | `crates/edge-twin/tests/replay.rs` |
+| Alert notifications | Slack, signed webhooks and email (against a local SMTP server) delivered with the root-cause hint; retries, rate limits and repeat folding | `notify.rs` tests; job `docker` checks that signed webhooks arrive |
+| Over-the-air updates | Rules applied to the live BPF maps without a reload, probes switched with a new epoch, broken probes reported as failed with the old ones still running; forged and tampered bundles rejected | `crates/edge-agent/tests/ota.rs`; `scripts/kernel-ota-test.sh` on Linux 7.0 in job `kernel`; job `docker` |
+| Documentation site | mdBook plus rustdoc, built with `-D warnings` and link-checked | job `docs` |
 | Real CAN hardware and boards, LTE latency, Yocto and Buildroot images | Not done yet: needs a CM4 or i.MX8 board, a CAN bus and a cellular link. The Yocto and Buildroot files have not been built into an image | |
 
 ## Architecture
 
 ```
  Gateway (Raspberry Pi CM4 / i.MX8M Plus / QEMU aarch64)                       Host or cloud
- ┌────────────────────────────────────────────────────────────┐             ┌─────────────────────────────────────┐
- │ kernel                                                     │             │ edge-store                          │
- │  can0 ──TC ingress/egress──► can_ingress / can_egress ─┐   │             │                                     │
- │  any skb ──tp_btf/kfree_skb──► kfree_skb ──────────────┼─► │             │  /ingest (WebSocket, TLS optional)  │
- │  syscalls ──raw_tp/sys_enter──► sys_enter ─────────────┘   │             │  udp :1884 (MQTT-SN)                │
- │   maps: EVENTS (ringbuf), SEQ, STATS, SKB_LAYOUT, POLICY,  │             │     │ token check (HMAC-SHA256)     │
- │         CONNECT_ALLOW, CONNECT_ALLOW6, ALERT_SEEN          │             │     │ in order by prev_batch_id     │
- ├─────────────────────────── EVENTS ringbuf ─────────────────┤             │     │ exactly once by batch_id      │
- │ edge-agent (Tokio)                                         │             │     ▼                               │
- │  AsyncFd drain ─► load shedder ─► batcher ─► WAL ring ─────┼─ WebSocket ►│  reorder window (+ journal)         │
- │  (epoll wakeup)   (delta compress  (+ agent   (64 KiB      │  or MQTT-SN │     │ strict (epoch, ktime, seq)    │
- │                    above 75% fill)  stats)     segments)   │  signed     │     ▼                               │
- │  BTF offset resolver, clock offset, uplink with backoff    │ ◄── acks ── │  append-only log ─► snapshotter     │
- └────────────────────────────────────────────────────────────┘             │     ▼                               │
-                                                                            │  digital twin: seek, scrub,         │
-                                                                            │  counterfactual replay, web UI,     │
-                                                                            │  /metrics                           │
-                                                                            └─────────────────────────────────────┘
+ ┌────────────────────────────────────────────────────────────┐             ┌──────────────────────────────────────┐
+ │ kernel                                                     │             │ edge-store                           │
+ │  can0 ──TC ingress/egress──► can_ingress / can_egress ─┐   │             │                                      │
+ │  any skb ──tp_btf/kfree_skb──► kfree_skb ──────────────┼─► │             │  /ingest (WebSocket, TLS optional)   │
+ │  syscalls ──raw_tp/sys_enter──► sys_enter ─────────────┘   │             │  udp :1884 (MQTT-SN)                 │
+ │   maps: EVENTS (ringbuf), SEQ, STATS, SKB_LAYOUT, POLICY,  │             │     │ token check (HMAC-SHA256)      │
+ │         CONNECT_ALLOW, CONNECT_ALLOW6, ALERT_SEEN          │             │     │ in order by prev_batch_id      │
+ ├─────────────────────────── EVENTS ringbuf ─────────────────┤             │     │ exactly once by batch_id       │
+ │ edge-agent (Tokio)                                         │             │     ▼                                │
+ │  AsyncFd drain ─► load shedder ─► batcher ─► WAL ring ─────┼─ WebSocket ►│  reorder window (+ journal)          │
+ │  (epoll wakeup)   (delta compress  (+ agent   (64 KiB      │  or MQTT-SN │     │ strict (epoch, ktime, seq)     │
+ │                    above 75% fill)  stats)     segments)   │  signed     │     ▼                                │
+ │  BTF offset resolver, clock offset, uplink with backoff    │ ◄── acks ── │  segmented log ─► snapshots          │
+ │                                                            │             │     │  LZ4 packing, disk budget      │
+ │  OTA client: verify ─► rules into maps / switch probes ◄───┼─ bundles ── │     ▼                                │
+ │              (pinned Ed25519 key)      (rollback)          │  reports ─► │  digital twin: seek, scrub,          │
+ └────────────────────────────────────────────────────────────┘             │  counterfactual, root-cause hints    │
+                                                                            │     │                                │
+                       edge-ota publish (offline signing key) ─────────────►│  OTA bundles (--ota-dir)             │
+                                                                            │  notifier ─► Slack, webhooks, email  │
+                                                                            │  web UI, HTTP API, /metrics          │
+                                                                            └──────────────────────────────────────┘
 ```
 
 | Layer | Runtime | Responsibility | Constraint honoured |
 |---|---|---|---|
 | 1. Kernel probes | `aya-ebpf`, `no_std` | Emit fixed-size events for CAN frames, drops and policy violations into one ring buffer | 512-byte stack, no heap, bounded loops only, events built in place inside the reserved ring-buffer slot |
-| 2. Edge agent | Rust, aya, Tokio | Drain, stamp clock offsets, shed load, batch, persist, sign, stream | Keeps recording through network partitions; WAL is bounded and flash-friendly |
-| 3. Event store | Rust, axum, rustls | Immutable per-gateway streams, snapshots, authentication | Strict monotonic order by kernel time and sequence id, exactly-once ingest on TCP and UDP |
-| 4. Digital twin | Rust (pure) + web UI | Rebuild state at any instant, replay incidents against new rules | Transition function reads nothing but its inputs |
+| 2. Edge agent | Rust, aya, Tokio | Drain, stamp clock offsets, shed load, batch, persist, sign, stream; apply signed updates | Keeps recording through network partitions; WAL is bounded and flash-friendly |
+| 3. Event store | Rust, axum, rustls | Immutable per-gateway streams, snapshots, retention, authentication, notifications, update distribution | Strict monotonic order by kernel time and sequence id, exactly-once ingest on TCP and UDP, bounded disk |
+| 4. Digital twin | Rust (pure) + web UI | Rebuild state at any instant, detect anomalies, explain alerts, replay incidents against new rules | Transition function reads nothing but its inputs |
+
+The [architecture chapter](docs/book/src/architecture.md) of the documentation follows one CAN frame through all four layers and lists where every piece of state lives.
 
 ## Repository layout
 
@@ -103,27 +122,32 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 .
 ├── Cargo.toml                  workspace (common, twin, store, agent)
 ├── Dockerfile                  store + agent image for the demo
-├── docker-compose.yml          store and two simulated gateways (WebSocket, MQTT-SN)
+├── docker-compose.yml          store, three simulated gateways and a webhook receiver for alerts
 ├── probes/                     eBPF programs (separate crate: nightly + bpfel-unknown-none)
 │   ├── src/main.rs
 │   ├── build.rs                selects pt_regs layout / syscall numbers per target arch
 │   └── .cargo/config.toml      target, build-std, bpf-linker, BPF CPU v3
 ├── crates/
-│   ├── edge-common/            TelemetryEvent, map types, wire codec, MQTT-SN codec, synthetic traffic
-│   ├── edge-agent/             agent binary: probes, BTF, shedder, WAL, uplinks (WebSocket, MQTT-SN), simulator
-│   ├── edge-store/             store binary: log, partitions, snapshots, API, TLS, MQTT-SN, metrics, ui.html
-│   └── edge-twin/              pure twin: DBC decoder, state, rules, syscall names, replay
+│   ├── edge-common/            TelemetryEvent, map types, wire codec, MQTT-SN codec, OTA manifests, synthetic traffic
+│   ├── edge-agent/             agent binary: probes, BTF, shedder, WAL, uplinks (WebSocket, MQTT-SN), OTA client, simulator
+│   ├── edge-store/             store binary: segmented log, retention, snapshots, API, TLS, MQTT-SN, notifications,
+│   │                           OTA server, metrics, ui.html; edge-ota (bundle signing tool)
+│   └── edge-twin/              pure twin: DBC decoder, state, rules, root-cause hints, syscall names, replay
 ├── deploy/
 │   ├── agent.toml              commented agent configuration
-│   ├── demo/                   tokens and agent configs for the Docker demo
+│   ├── alerts.example.toml     alert notifications: Slack, webhook, email
+│   ├── demo/                   tokens, agent configs, alerts, OTA demo key and rules, webhook receiver
 │   ├── yocto/meta-edge-twin/   Yocto layer: agent recipe (from source or from the release tarball), kernel config
 │   ├── buildroot/              Buildroot external tree: agent package, kernel config fragment
 │   ├── twin/gateway.dbc        sample DBC (matches the simulator)
 │   ├── twin/rules.json         sample production rules
 │   ├── kernel/bpf.config       Kconfig fragment for Yocto / Buildroot
 │   └── systemd/                unit files for agent and store
-├── scripts/                    build-probes, build-release, kernel-test, bench-overhead, vcan setup, CAN traffic, netem
-└── docs/screenshots/
+├── scripts/                    build-probes, build-release, build-docs, kernel-test, kernel-ota-test, bench-overhead,
+│                               vcan setup, CAN traffic, netem, check-docs
+└── docs/
+    ├── book/                   documentation site (mdBook): book.toml, src/*.md
+    └── screenshots/
 ```
 
 ## Quick start with Docker
@@ -132,9 +156,19 @@ Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI,
 docker compose up --build
 ```
 
-Then open http://localhost:7070. Three simulated gateways stream into the store: `00c0ffee00000002` over WebSocket at 3,000 CAN frames/s, `00c0ffee00000003` over MQTT-SN (UDP) at 1,000 frames/s, and `00c0ffee00000004`, whose simulated ring buffer runs 97% full so that its agent sheds load and loses events in the kernel. Each signs its batches with its own token from `deploy/demo/tokens`, and the store refuses anything else. On the first two, a scripted incident unfolds over the first 90 to 120 seconds: a wheel-speed id goes silent, the coolant temperature climbs, a burst of packet drops, a compromised service runs `execve` and connects to an unknown host, and someone injects spoofed engine frames. Prometheus metrics are at http://localhost:7070/metrics.
+Then open http://localhost:7070. The store runs with a 1 GB disk budget per gateway, alert notifications and an over-the-air bundle directory. Three simulated gateways stream into it: `00c0ffee00000002` over WebSocket at 3,000 CAN frames/s, `00c0ffee00000003` over MQTT-SN (UDP) at 1,000 frames/s, and `00c0ffee00000004`, whose simulated ring buffer runs 97% full so that its agent sheds load and loses events in the kernel. Each signs its batches with its own token from `deploy/demo/tokens`, and the store refuses anything else. On the first two, a scripted incident unfolds over the first 90 to 120 seconds: a wheel-speed id goes silent, the coolant temperature climbs, a burst of packet drops, a compromised service runs `execve` and connects to an unknown host, and someone injects spoofed engine frames. Prometheus metrics are at http://localhost:7070/metrics.
 
-The **Fleet** tab (http://localhost:7070/#fleet) shows every gateway's health, event rate and loss and drop counters; click a card to open that gateway's twin. In the **Twin** tab, drag on the timeline, use the slider or the arrow keys (Shift for 1,000 events) to scrub; hover an alert marker to see what it was and click it to jump to the event that raised it. The counterfactual panel at the bottom replays a range of the log under production rules and under edited rules and shows both side by side.
+```sh
+docker compose logs -f alert-sink                    # live alerts, each with its root-cause hint
+curl -X POST http://localhost:7070/api/notify/test   # a test notification to every sink
+
+# A signed rules update to every gateway, over the air (demo key)
+docker compose exec store edge-ota publish --key /etc/edge-demo/ota-demo.key \
+    --dir /data/ota --rules /etc/edge-demo/ota-rules.toml --notes "demo rules"
+curl -s http://localhost:7070/api/ota                # which gateway runs which bundle
+```
+
+The **Fleet** tab (http://localhost:7070/#fleet) shows every gateway's health, event rate and loss and drop counters; click a card to open that gateway's twin. In the **Twin** tab, drag on the timeline, use the slider or the arrow keys (Shift for 1,000 events) to scrub; hover an alert marker to see what it was and click it to jump to the event that raised it and open its root-cause hint. The counterfactual panel at the bottom replays a range of the log under production rules and under edited rules and shows both side by side.
 
 ## Quick start without Docker
 
@@ -299,7 +333,7 @@ Configuration is a TOML file; see the commented `deploy/agent.toml`. Syscalls in
 
 Source: `crates/edge-store/src/`.
 
-- **Log (`log.rs`).** One append-only file per gateway of fixed 104-byte records (epoch + event + CRC32). Record `i` lives at byte `i * 104`, so random access and binary search by key need no separate index. A torn or corrupt tail is truncated on open.
+- **Log (`log.rs`).** A segmented append-only log per gateway of fixed 104-byte records (epoch + event + CRC32). Event indices are global and never change; segments are named after their first index. The live segment is a plain file with records at fixed offsets, so appends, random access and binary search by key need no separate index. Every 262,144 events the segment is sealed and later packed with LZ4 (see [Retention and compaction](#retention-and-compaction)). A torn or corrupt tail is truncated on open.
 - **Ordering (`partition.rs`).** The total order is `(epoch, timestamp_ns, seq_id)`. Ring-buffer output is only roughly ordered by time across CPUs, so events wait in a reorder window (50 ms of kernel time by default) before they are committed. Events that arrive after their slot has been committed are kept in `late.log` and counted, never silently dropped.
 - **Exactly once, in order, on any transport.** A batch whose id is at or below the last applied id is a retransmission: it is acknowledged and ignored. A batch whose predecessor (`prev_batch_id`) has not been applied yet overtook it on the network: it is held in memory, unacknowledged, and applied as soon as the predecessor arrives. Acknowledgements are cumulative. Accepted events are written to a journal before the acknowledgement, so a crash while events are still inside the reorder window loses nothing.
 - **Snapshots (`snapshots.rs`).** A snapshot builder follows the log head and writes the full twin state every 10,000 events or 30 s of kernel time, whichever comes first (written atomically, checksummed). Because the policy uses event time, snapshot positions are themselves deterministic. Snapshots carry a format tag; after an upgrade that changes the twin's state, the store discards old snapshots and rebuilds them from the log at start-up.
@@ -312,16 +346,22 @@ Source: `crates/edge-store/src/`.
 |---|---|
 | `GET /ingest` (WebSocket) | Agent ingest: binary batch frames in, `{"ack": <batch_id>, "duplicate": bool}` text frames out |
 | `POST /api/ingest` | Same as above, one batch per request (401 for a bad signature, 409 when out of order) |
-| `GET /api/gateways` | Gateways with event counts, pending reorder events, losses, last batch |
-| `GET /api/fleet` | Every gateway's health (`ok`, `degraded`, `stale`, `offline`) with the reasons, events per second and the last 60 s of rate, loss counters, drops per interface, conditions the twin currently flags, and the last alert |
+| `GET /api/gateways` | Gateways with event counts, first stored index, pending reorder events, losses, last batch, disk use and retention |
+| `GET /api/fleet` | Every gateway's health (`ok`, `degraded`, `stale`, `offline`) with the reasons, events per second and the last 60 s of rate, loss counters, drops per interface, conditions the twin currently flags, the last alert, disk use and over-the-air state |
 | `GET /api/gateways/{gw}/state?index=N` or `?epoch=E&t=NS` | Twin state at a log index or kernel timestamp, with seek statistics |
 | `GET /api/gateways/{gw}/timeline` | Cumulative counters per snapshot, every alert raised over the log (`marks`, newest 2,000) and the gateway's architecture (drives the timeline) |
 | `GET /api/gateways/{gw}/events?from=N&limit=M` | Raw decoded events, with syscall names and `connect()` destinations |
+| `GET /api/gateways/{gw}/explain?index=N&tag=T` | Root-cause hint for the alert raised at event `N`: where its episode began, the linked alerts and the context |
 | `POST /api/gateways/{gw}/counterfactual` | `{from, to, warmup, rules}`: replay a range under production and candidate rules; returns both alert lists and the differences |
 | `GET /api/syscalls/{arch}` | Syscall number to name for `x86_64` or `aarch64` |
 | `GET /api/rules`, `GET /api/metrics` | Production rules; twin sync latency (p50, p99, max) |
+| `GET /api/notify`, `POST /api/notify/test` | Notification sinks and their counters; send a test notification |
+| `GET /api/ota` | Published over-the-air bundles and the latest report of every gateway |
+| `GET /api/ota/{gw}/manifest`, `GET /api/ota/files/{version}/{file}`, `POST /api/ota/{gw}/status` | Used by agents: the newest signed bundle, its files, and the signed status report |
 | `GET /metrics` | Prometheus metrics |
 | `GET /` | Web UI |
+
+Request parameters, response fields and examples for every route are in the [HTTP API reference](docs/book/src/api.md).
 
 ## Layer 4: digital twin
 
@@ -357,6 +397,58 @@ The simulator's scripted incident exercises all of them. In `tests/replay.rs` (3
 
 On the timeline the alerts sit in five lanes (security, signals, CAN bus, drops, data loss); fixed-rule alerts are drawn as bars and learned-baseline anomalies as diamonds.
 
+## Root-cause hints
+
+An alert fires when a limit is crossed, which is rarely when the trouble began. Every alert therefore carries the onset of its episode, tracked by the deterministic transition function: the first sample of a signal's excursion (more than 2 standard deviations from its learned mean), the frame at which a CAN id's count ran ahead of its usual pace, the last frame before a silence, the first drop of a burst, the first security event of a process. To explain an alert, the twin (`explain.rs`) chains it backwards with related alerts (same signal, CAN id, interface or process; a signal and its CAN id when their episodes began within a second) and reports the earliest onset in the chain as the probable origin, plus the alerts on other subjects that began shortly before as context.
+
+In the scripted incident this traces the coolant alert at 110 degC back to the first unusual sample 2.2 s earlier, the flooding alert to the first spoofed frame, the denied `connect()` to the `execve` of the same process, and the drop burst to its first drop. In the UI, clicking any alert opens the panel below with a button that moves the cursor to the onset; `GET /api/gateways/{gw}/explain` returns the same as JSON, and every notification carries it. Links of the form `/#twin/<gateway>/<index>/<tag>` open a gateway's twin at an alert with its hint. Details: [docs/book/src/root-cause.md](docs/book/src/root-cause.md).
+
+The coolant temperature crossed its 110 degC limit at event 3,040,415; the hint traces the episode back 2.2 s to the first sample that left the usual band, which had already raised the learned-baseline anomaly, and lists the alerts on other subjects in the 10 s before:
+
+![Root-cause hint for the coolant alert](docs/screenshots/12-root-cause-hint.png)
+
+## Retention and compaction
+
+The log of each gateway is a chain of segments of 262,144 events (`--segment-events`). The live segment is plain; sealed segments are packed in the background into independent blocks of 4,096 records, byte-shuffled and LZ4-compressed, with a footer index, so a seek decompresses one block. That takes the log from 104 to about 9 bytes per event; seeks over 1M events stay at p99 9.1 ms.
+
+With `--retain-bytes 20G` (a per-gateway budget covering log, snapshots, alert index and late events) and/or `--retain-for 90d`, a maintenance task (every `--maintain-secs`, 10 s) removes the oldest sealed segments. Before anything is deleted, the twin state at the new first event is written as a snapshot and the new base is recorded durably, so the state at every remaining event and every later alert are exactly what they were, and a crash mid-way is finished on the next start. Indices stay global: the API reports `first_index`, clamps earlier requests to it, and the UI's timeline starts at the oldest kept event. A single-file log from an older version is split into segments on first start. Details: [docs/book/src/retention.md](docs/book/src/retention.md).
+
+## Alert notifications
+
+`edge-store --alerts alerts.toml` sends every alert the production rules raise on live data to Slack (incoming webhook), any HTTP endpoint (JSON, signed with HMAC-SHA256 in `X-Edge-Twin-Signature` when a secret is set) or email over SMTP (STARTTLS or TLS). Each notification has a plain-text description, the root-cause hint ("Probably began 2.2 s earlier at event #3,033,739: EngineData.CoolantTemp first moved away from its usual values.") and a link into the twin. Sinks can filter by alert tag and gateway, have their own queue, rate limit and retries, and repeats of the same alert within `repeat_after_secs` are folded into the next notification. Secrets can come from the environment (`${SLACK_WEBHOOK_URL}`). Alerts re-raised while the store replays its log after a restart are not sent again.
+
+```toml
+public_url = "https://twin.example.com"
+repeat_after_secs = 300
+
+[[sink]]
+name = "ops-slack"
+kind = "slack"
+url = "${SLACK_WEBHOOK_URL}"
+exclude_tags = ["syscall"]
+
+[[sink]]
+name = "incident-webhook"
+kind = "webhook"
+url = "https://ops.example.com/hooks/edge-twin"
+secret = "${EDGE_WEBHOOK_SECRET}"
+```
+
+`POST /api/notify/test` sends a test to every sink and `GET /api/notify` shows each sink's counters. The full sample with email is `deploy/alerts.example.toml`; details and the JSON format in [docs/book/src/alerting.md](docs/book/src/alerting.md).
+
+## Over-the-air updates of probes and rules
+
+Syscall allowlists, `connect()` allowlists and critical CAN ids change more often than firmware. Bundles of rules and compiled probe objects are signed offline with an Ed25519 key (`edge-ota`), served by the store from `--ota-dir`, and applied by every agent that pins the public key:
+
+```sh
+edge-ota keygen --out ota                       # ota.key stays offline, ota.pub goes into agent.toml [ota]
+edge-ota publish --key ota.key --dir /var/lib/edge-store/ota --rules rules.toml --notes "allow epoll_pwait"
+edge-ota publish --key ota.key --dir /var/lib/edge-store/ota \
+    --probes x86_64=probes-x86_64.o --probes aarch64=probes-aarch64.o --gateway 00c0ffee00000002
+```
+
+An agent applies a bundle only if the signature verifies against its pinned key, the version is newer than the one it runs, the bundle is meant for it, and every file matches the SHA-256 in the signed manifest; so a compromised store cannot push anything. Rules are written into the running probes' maps (new entries first, then removals) with no reload. New probes are attached next to the old ones, the old ring buffer is drained, and the agent switches to a new epoch; if the new probes deliver no events within `health_secs` the previous ones come back and the update is reported as rolled back. Applied bundles survive agent restarts. Every agent reports each attempt to the store, signed with its token; `GET /api/ota` and the fleet view show who runs what. CI exercises it on a real kernel (`scripts/kernel-ota-test.sh`) and across the Docker demo. Details: [docs/book/src/ota.md](docs/book/src/ota.md).
+
 ## Fleet view
 
 The **Fleet** tab of the UI (`/#fleet`, data from `GET /api/fleet`) shows one card per gateway, refreshed every second:
@@ -366,6 +458,7 @@ The **Fleet** tab of the UI (`/#fleet`, data from `GET /api/fleet`) shows one ca
 - **Counters.** Events stored, kernel losses, shed events, WAL drops, unexplained sequence gaps, late events, duplicate batches and total alerts.
 - **Kernel drops** per interface with the most frequent drop reason and the usual drop rate learned by the anomaly detector.
 - **Active now**: what the twin currently flags (signals out of range or anomalous, CAN ids silent, flooding or quiet, drop bursts), and the last alert.
+- **Disk** use against the gateway's budget and how many of its oldest events retention retired, and the **over-the-air update** it runs.
 
 Clicking a card opens that gateway's twin. The event counts, losses, alert totals and freshness are also exported to Prometheus for alerting (see below).
 
@@ -383,8 +476,25 @@ Clicking a card opens that gateway's twin. The event counts, losses, alert total
 | `edge_gateway_kernel_lost_events{gateway}`, `edge_gateway_shed_events{gateway}` | Losses reported by the agent for the current epoch |
 | `edge_gateway_alerts_total{gateway}` | Alerts raised under the production rules |
 | `edge_gateway_last_event_timestamp_seconds{gateway}` | Freshness: alert when `time() - this` grows |
+| `edge_gateway_disk_bytes{gateway}`, `edge_gateway_disk_budget_bytes{gateway}` | Bytes on disk and the per-gateway budget |
+| `edge_gateway_first_retained_index{gateway}`, `edge_gateway_retention_dropped_events_total{gateway}` | Retention: first stored index, events removed |
+| `edge_gateway_packed_saved_bytes_total{gateway}` | Bytes saved by LZ4 packing |
+| `edge_store_notifications_total{sink,kind,result}` | Notifications sent, failed, rate limited or dropped per sink |
 
-A useful first alert is `time() - edge_gateway_last_event_timestamp_seconds > 60` (a gateway stopped reporting), and `increase(edge_gateway_kernel_lost_events[5m]) > 0` (the ring buffer is too small for the load).
+A useful first alert is `time() - edge_gateway_last_event_timestamp_seconds > 60` (a gateway stopped reporting), and `increase(edge_gateway_kernel_lost_events[5m]) > 0` (the ring buffer is too small for the load). The [Prometheus page](docs/book/src/prometheus.md) of the documentation lists every metric with a set of alert rules.
+
+## Documentation
+
+The documentation site is an [mdBook](https://rust-lang.github.io/mdBook/) in `docs/book`, readable directly on GitHub starting from [docs/book/src/SUMMARY.md](docs/book/src/SUMMARY.md):
+
+| Part | Pages |
+|---|---|
+| Getting started | [Quick start](docs/book/src/quickstart.md), [a tour of the UI](docs/book/src/tour.md), [running on a real gateway](docs/book/src/gateway.md), [release builds](docs/book/src/release.md) |
+| Architecture | [Overview](docs/book/src/architecture.md), [event record and wire format](docs/book/src/event-record.md), [kernel probes](docs/book/src/probes.md), [edge agent](docs/book/src/agent.md), [event store](docs/book/src/store.md), [digital twin](docs/book/src/twin.md), [anomaly detection](docs/book/src/anomaly.md), [root-cause hints](docs/book/src/root-cause.md) |
+| Operations | [Configuration](docs/book/src/configuration.md), [security](docs/book/src/security.md), [retention](docs/book/src/retention.md), [alert notifications](docs/book/src/alerting.md), [over-the-air updates](docs/book/src/ota.md), [fleet view](docs/book/src/fleet.md), [Prometheus](docs/book/src/prometheus.md) |
+| Reference | [HTTP API](docs/book/src/api.md), [command-line tools](docs/book/src/cli.md), [Rust API](docs/book/src/rustdoc.md), [benchmarks](docs/book/src/benchmarks.md), [design decisions](docs/book/src/design.md), [limitations](docs/book/src/limitations.md), [development and CI](docs/book/src/development.md) |
+
+`scripts/build-docs.sh` builds the site with the workspace rustdoc under `api/` and checks every internal link; CI does the same on every push (job `docs`) and uploads the result as the `github-pages` artifact. Once the repository is public and GitHub Pages is enabled with GitHub Actions as its source, the `pages` job publishes it from `main`.
 
 ## Screenshots
 
@@ -393,6 +503,11 @@ All screenshots were taken from this code: the simulated gateways `00c0ffee00000
 **Fleet view.** Five gateways: two streaming normally, one whose ring buffer runs nearly full (degraded: kernel losses and load shedding), and two that stopped sending.
 
 ![Fleet view](docs/screenshots/09-fleet-dashboard.png)
+
+**Fleet view with retention and over-the-air updates.** Each card shows the disk the gateway uses against its 1 GB budget and how many of its oldest events retention retired, and the two live gateways report probe bundle v2 applied (with the new epoch).
+
+![Fleet view with disk use and over-the-air state](docs/screenshots/13-fleet-disk-and-ota.png)
+
 
 **Live head.** The timeline at the top marks every alert in the recording by lane (bars for fixed rules, diamonds for learned anomalies). Below: signals decoded through the DBC (with value-table labels such as "Neutral" and "Cell voltages"), the alerts raised up to the cursor, CAN ids with periods, drops by reason, processes and denied connections, and the events just before the cursor. The header shows the twin sync latency.
 
@@ -438,13 +553,15 @@ All screenshots were taken from this code: the simulated gateways `00c0ffee00000
 
 | Metric | Target | Measured here | How |
 |---|---|---|---|
-| Time-travel seek speed | < 150 ms to any timestamp in a 1M-event trace | In memory: p50 2.4 ms, p99 5.2 ms, max 5.5 ms. On-disk store: p50 2.8 ms, p99 6.1 ms, max 7.5 ms | `cargo run --release -p edge-twin --example seek_bench`; `cargo run --release -p edge-store --example seek_bench_file` (500 random timestamps, cold cursor each time, snapshot every 10,000 events; build VM with other work running) |
+| Time-travel seek speed | < 150 ms to any timestamp in a 1M-event trace | In memory: p50 2.4 ms, p99 5.2 ms, max 5.5 ms. On-disk store, plain segments: p50 2.75 ms, p99 5.89 ms, max 7.37 ms; LZ4-packed segments: p50 4.38 ms, p99 9.14 ms, max 10.40 ms | `cargo run --release -p edge-twin --example seek_bench`; `cargo run --release -p edge-store --example seek_bench_file` (500 random timestamps, cold cursor each time, snapshot every 10,000 events; build VM with other work running) |
 | Determinism | Snapshot path equals full replay | Equal digests at 40 random points and at the end of a 1M-event trace | `tests/replay.rs`, `seek_bench` |
 | Replay throughput | n/a | 2.0 M events/s from genesis, with the learned detectors on | `seek_bench` |
 | Event drop rate | 0% ring-buffer drops under burst | 0 reserve failures and contiguous sequence ids, including 4,000 CAN frames and drop bursts in CI | `STATS` map, twin `KernelLoss` and `SequenceGap` alerts, `scripts/kernel-test.sh` |
 | Delivery | Exactly once, in order | Exactly once and in order over WebSocket with a mid-stream cut, and over MQTT-SN with 5% loss each way plus reordering | `crates/edge-agent/tests/partition.rs` |
 | Twin sync latency | < 50 ms p99 LAN, < 250 ms LTE | Under 1 ms p99 on loopback with an idle host | `GET /api/metrics`; LAN and LTE need the real network |
 | Gateway CPU overhead | < 3% of one core at 10,000 frames/s | 1.31% to 2.39% of one core on GitHub runners (x86_64, Linux 7.0), varying between runs with the runner's CPU: agent 0.96% to 1.66%, BPF programs 0.34% to 0.73% (137 to 294 ns per run). Not yet measured on a CM4 or i.MX8, whose cores are slower | `scripts/bench-overhead.sh` (CI job `overhead`, fails above 3%): agent CPU from `/proc/<pid>/stat`, BPF run time from the kernel's statistics with `kernel.bpf_stats_enabled=1`. `scripts/bench-cpu.sh` does the same with `pidstat` and `bpftool` on a board where the agent already runs |
+| Storage | n/a | 104 bytes per event live, about 9 bytes per event packed, about 120 ms to pack a 262,144-event segment | `seek_bench_file`, `log.rs` tests |
+| Root-cause hints | Point at where each fault began | All five scripted faults traced to their start | `tests/replay.rs::root_cause_hints_point_at_where_each_story_began` |
 | Anomaly detection | Catch faults without hand-set limits, no false alarms | All four scripted faults caught once each, nothing else flagged (30 s, 300,000 events) | `tests/replay.rs::learned_baselines_catch_what_fixed_limits_miss` |
 
 ## Design decisions and deviations from the original design
@@ -458,6 +575,11 @@ All screenshots were taken from this code: the simulated gateways `00c0ffee00000
 - **Order across transports.** Each batch names the batch sent before it. That lets a UDP transport lose and reorder datagrams while the log stays in send order, and it still works when the WAL recycled unsent batches during a long outage (their ids are simply skipped).
 - **Agent stats markers.** Load shedding intentionally creates sequence gaps. Markers let the twin distinguish them from loss; they also carry the gateway's architecture.
 - **Rule-dependent state is separate.** Detector state lives in `Derived`, which counterfactual replay resets, so snapshots taken under production rules can seed a replay under different rules. This includes the learned baselines, so a counterfactual run learns them again from its warm-up range.
+- **Segmented log with global indices.** Dropping a file removes a prefix of the log, and indices in snapshots, alerts and links stay valid forever.
+- **Byte-shuffled LZ4.** Records are fixed-size, so storing byte `k` of every record together turns slowly changing fields into long runs; LZ4 then compresses about 11 to 1 and decompressing one 4,096-record block per seek keeps the p99 under 10 ms. Packing happens off the write path.
+- **A snapshot at the retention base.** The twin is a pure function of the log, so the state at the first kept event is computed before anything is deleted; nothing downstream needs to know that history was cut.
+- **Onsets in the transition function.** Tracking where each episode began inside the deterministic transition makes root-cause hints free at alert time and identical in every replay.
+- **Offline signing for over-the-air bundles.** The store is the most exposed component, so it only serves bundles; the key that decides what runs in a gateway's kernel never touches it.
 - **Ring-buffer wake-ups.** At high CAN rates the classifier submits frames with `BPF_RB_NO_WAKEUP` except every 256th, and the agent also drains on its 20 ms tick, so the agent wakes about 90 times a second instead of 10,000. Drops and security alerts always wake it immediately.
 
 ## Limitations and next steps
@@ -467,24 +589,30 @@ All screenshots were taken from this code: the simulated gateways `00c0ffee00000
 - The learned detectors are univariate (one signal, one id, one interface at a time); correlations between signals are not modelled.
 - MQTT-SN traffic is signed but not encrypted (DTLS is not implemented). Use `wss://` where confidentiality matters.
 - The read API and the UI have no authentication of their own.
-- The store keeps one log file per gateway and holds the gateway's lock during a seek; very large fleets would want sharding and log segment rotation and compaction.
+- The store holds a gateway's lock during a seek and runs on one machine; very large fleets would want sharding across stores.
+- Retention removes whole segments, so disk use moves in steps of one packed segment; a budget should be several segments large.
+- Root-cause hints link alerts by subject and timing, not by a causal model of the vehicle; unrelated alerts that began shortly before are listed as context, not ruled out.
+- Notifications have no persistent outbox: alerts raised while a sink is down for longer than the three retries are counted as failed.
+- The over-the-air probe switch has been tested on x86_64 kernels in CI, not yet on an arm64 board.
 - The probe object is built per architecture because `pt_regs` layout and syscall numbers differ.
 
 ## Development
 
 ```sh
-cargo test --workspace                     # 57 tests; one reads /sys/kernel/btf/vmlinux if present
+cargo test --workspace                     # 71 tests; one reads /sys/kernel/btf/vmlinux if present
 cargo clippy --workspace --all-targets
 scripts/build-probes.sh                    # needs nightly + rust-src + bpf-linker
 cargo build --release && sudo scripts/kernel-test.sh   # loads the probes; needs vcan and can-utils
 SKIP_CAN=1 sudo scripts/kernel-test.sh     # kernels without CONFIG_CAN
+sudo scripts/kernel-ota-test.sh            # over-the-air rules and probe switch on the running kernel
 cargo run --release -p edge-twin --example seek_bench
 cargo run --release -p edge-store --example seek_bench_file
 sudo scripts/bench-overhead.sh             # CPU overhead at 10,000 CAN frames/s on vcan0
 scripts/build-release.sh                   # release tarballs (needs zig and cargo-zigbuild)
+scripts/build-docs.sh                      # documentation site + rustdoc, link-checked (needs mdbook)
 ```
 
-Toolchains: stable Rust 1.98 or newer for the workspace (aya 0.16), nightly with `rust-src` for `probes/` (pinned by `probes/rust-toolchain.toml`). GitHub Actions (`.github/workflows/ci.yml`) runs clippy, the tests and the seek benchmark (`workspace`), builds the probe object (`probes`), loads the probes into the runner's kernel and checks CAN, drop and syscall capture end to end (`kernel`), starts the Docker demo and checks that all three gateways stream and that the fleet API reports their health correctly (`docker`), measures the gateway CPU overhead (`overhead`), and builds the release tarballs and runs the arm64 one under qemu (`release`).
+Toolchains: stable Rust 1.98 or newer for the workspace (aya 0.16), nightly with `rust-src` for `probes/` (pinned by `probes/rust-toolchain.toml`). GitHub Actions (`.github/workflows/ci.yml`) runs clippy, the tests and the seek benchmark (`workspace`), builds the probe object (`probes`), loads the probes into the runner's kernel and checks CAN, drop and syscall capture end to end, then over-the-air rule updates, a probe switch and a broken probe bundle (`kernel`), starts the Docker demo and checks that all three gateways stream, that the fleet API reports their health correctly, that signed alert notifications arrive and that over-the-air bundles are applied everywhere (`docker`), builds and link-checks the documentation site (`docs`), measures the gateway CPU overhead (`overhead`), and builds the release tarballs and runs the arm64 one under qemu (`release`).
 
 ## License
 

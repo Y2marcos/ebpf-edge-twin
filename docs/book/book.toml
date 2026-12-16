@@ -1,0 +1,18 @@
+[book]
+title = "Edge Twin: eBPF gateway and time-travel digital twin"
+description = "Documentation for the eBPF-instrumented edge gateway and its event-sourced digital twin: architecture, quick start, operations and API reference."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+git-repository-url = "https://github.com/Y2marcos/ebpf-edge-twin"
+edit-url-template = "https://github.com/Y2marcos/ebpf-edge-twin/edit/main/docs/book/{path}"
+site-url = "/ebpf-edge-twin/"
+default-theme = "light"
+preferred-dark-theme = "navy"
+
+[output.html.search]
+limit-results = 20

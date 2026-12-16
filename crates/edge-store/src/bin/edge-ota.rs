@@ -2,10 +2,12 @@
 //! signed bundles of rules and probe objects into a store's `--ota-dir`,
 //! and list what is published.
 //!
-//!     edge-ota keygen --out /secure/ota
-//!     edge-ota publish --key /secure/ota.key --dir /var/lib/edge-store/ota \
-//!         --version 2 --rules rules.toml --probes x86_64=edge-probes --notes "tighter allowlist"
-//!     edge-ota list --dir /var/lib/edge-store/ota --public-key /secure/ota.pub
+//! ```text
+//! edge-ota keygen --out /secure/ota
+//! edge-ota publish --key /secure/ota.key --dir /var/lib/edge-store/ota \
+//!     --version 2 --rules rules.toml --probes x86_64=edge-probes --notes "tighter allowlist"
+//! edge-ota list --dir /var/lib/edge-store/ota --public-key /secure/ota.pub
+//! ```
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
@@ -22,9 +24,10 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create an Ed25519 key pair: <out>.key (secret, keep it off the store)
-    /// and <out>.pub (goes into every agent's [ota] public_key).
+    /// Create an Ed25519 key pair: OUT.key (secret, keep it off the store)
+    /// and OUT.pub (goes into every agent's `[ota] public_key`).
     Keygen {
+        /// Path prefix of the two key files.
         #[arg(long)]
         out: PathBuf,
     },
@@ -39,7 +42,7 @@ enum Cmd {
         /// Bundle version: higher than every published one. Default: next.
         #[arg(long)]
         version: Option<u64>,
-        /// Rules (TOML): [[policies]], connect_allow and critical_can_ids,
+        /// Rules (TOML): policies, connect_allow and critical_can_ids,
         /// as in agent.toml. They replace the gateway's rules.
         #[arg(long)]
         rules: Option<PathBuf>,
@@ -50,13 +53,16 @@ enum Cmd {
         /// Only these gateways (hex ids); all if none.
         #[arg(long = "gateway")]
         gateways: Vec<String>,
+        /// Free text shown in `list`, the API and agent logs.
         #[arg(long, default_value = "")]
         notes: String,
     },
     /// List published bundles, verifying them if a public key is given.
     List {
+        /// The store's --ota-dir.
         #[arg(long)]
         dir: PathBuf,
+        /// Public key file from `keygen` (.pub): check every bundle's signature.
         #[arg(long)]
         public_key: Option<PathBuf>,
     },
