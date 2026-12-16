@@ -16,8 +16,8 @@ pub struct TwinState {
     pub seq: SeqTracker,
     /// ifindex -> CAN key -> last frame.
     pub can: BTreeMap<u32, BTreeMap<u32, CanFrameState>>,
-    /// CAN key -> last time it was seen on any interface (current epoch).
-    pub can_last_seen: BTreeMap<u32, u64>,
+    /// CAN key -> last frame seen on any interface (current epoch).
+    pub can_last_seen: BTreeMap<u32, Onset>,
     /// "Message.Signal" -> last decoded value.
     pub signals: BTreeMap<String, SignalValue>,
     /// ifindex -> drop counters.
@@ -165,6 +165,28 @@ pub struct Derived {
     pub can_rates: BTreeMap<u32, RateStats>,
     /// ifindex -> kernel drops per bucket.
     pub drop_rates: BTreeMap<u32, RateStats>,
+    /// "Message.Signal" -> first sample of its current excursion from normal.
+    pub signal_excursion: BTreeMap<String, Onset>,
+    /// ifindex -> current run of closely spaced drops.
+    pub drop_runs: BTreeMap<u32, Episode>,
+    /// pid -> current run of security events.
+    pub proc_episodes: BTreeMap<u32, Episode>,
+    /// The previous agent stats marker (losses happened after it).
+    pub last_marker: Option<Onset>,
+}
+
+/// Where something began: a log index and its kernel time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Onset {
+    pub index: u64,
+    pub timestamp_ns: u64,
+}
+
+/// A run of related events: where it started and when it was last extended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Episode {
+    pub start: Onset,
+    pub last_ts: u64,
 }
 
 /// Exponentially weighted mean and variance. A plain running mean for the
@@ -215,6 +237,8 @@ pub struct RateStats {
     pub skip: bool,
     /// A high-rate alert is active (re-armed once a bucket ends normal).
     pub high: bool,
+    /// First frame at which the count ran ahead of the usual pace.
+    pub surge: Option<Onset>,
     /// A low-rate alert is active (re-armed once a bucket ends normal).
     pub low: bool,
 }
@@ -226,6 +250,12 @@ pub struct Alert {
     /// Log index of that event.
     pub index: u64,
     pub kind: AlertKind,
+    /// Where the episode behind the alert began: the first unusual sample of
+    /// the signal, the first frame of a flood, the last frame before a
+    /// silence, the first drop of a burst, the first security event of the
+    /// process. Root-cause hints start from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onset: Option<Onset>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -237,7 +267,15 @@ pub enum AlertKind {
     /// More than `max_drops` kernel drops on one interface within `window_ns`.
     DropBurst { ifindex: u32, drops: u32, window_ns: u64 },
     /// A decoded CAN signal left its allowed range.
-    SignalOutOfRange { signal: String, value: f64, min: f64, max: f64 },
+    SignalOutOfRange {
+        signal: String,
+        value: f64,
+        min: f64,
+        max: f64,
+        /// CAN key of the message carrying the signal.
+        #[serde(default)]
+        can_key: u32,
+    },
     /// A watched CAN id went silent for longer than its timeout.
     CanTimeout { can_key: u32, silent_ns: u64 },
     /// Sequence ids are missing beyond what the agent reported as shed or
@@ -247,7 +285,14 @@ pub enum AlertKind {
     KernelLoss { lost: u64 },
     /// A signal moved far from the mean learned for it on this gateway, even
     /// if it is still inside its DBC range.
-    SignalAnomaly { signal: String, value: f64, mean: f64, std: f64 },
+    SignalAnomaly {
+        signal: String,
+        value: f64,
+        mean: f64,
+        std: f64,
+        #[serde(default)]
+        can_key: u32,
+    },
     /// A CAN id sent far more frames than usual in one bucket (flooding or
     /// injection, `high`) or far fewer (silence).
     CanRate { can_key: u32, frames: u64, expected: f64, window_ns: u64, high: bool },
@@ -290,9 +335,52 @@ impl AlertKind {
     }
 }
 
+impl AlertKind {
+    /// The thing the alert is about: a signal, a CAN id, an interface, a
+    /// process, or the capture pipeline itself. Root-cause hints link alerts
+    /// about the same thing (and signals with their message's CAN id).
+    pub fn entity(&self) -> String {
+        match self {
+            AlertKind::Syscall { pid, .. } | AlertKind::ConnectDenied { pid, .. } => format!("pid {pid}"),
+            AlertKind::SignalOutOfRange { signal, .. } | AlertKind::SignalAnomaly { signal, .. } => signal.clone(),
+            AlertKind::CanTimeout { can_key, .. } | AlertKind::CanRate { can_key, .. } => can_entity(*can_key),
+            AlertKind::DropBurst { ifindex, .. } | AlertKind::DropSpike { ifindex, .. } => format!("if {ifindex}"),
+            AlertKind::SequenceGap { .. } | AlertKind::KernelLoss { .. } => "capture pipeline".into(),
+        }
+    }
+
+    /// CAN key of the frames the alert is about, if any.
+    pub fn can_key(&self) -> Option<u32> {
+        match self {
+            AlertKind::SignalOutOfRange { can_key, .. }
+            | AlertKind::SignalAnomaly { can_key, .. }
+            | AlertKind::CanTimeout { can_key, .. }
+            | AlertKind::CanRate { can_key, .. } => Some(*can_key),
+            _ => None,
+        }
+    }
+}
+
+pub fn can_entity(k: u32) -> String {
+    if k & 0x8000_0000 != 0 {
+        format!("CAN 0x{:08X}", k & 0x1FFF_FFFF)
+    } else {
+        format!("CAN 0x{k:03X}")
+    }
+}
+
 impl Alert {
+    pub fn new(key: EventKey, index: u64, kind: AlertKind, onset: Option<Onset>) -> Self {
+        Self { key, index, kind, onset }
+    }
+
     pub fn fingerprint(&self) -> (EventKey, &'static str, String) {
         (self.key, self.kind.tag(), self.kind.subject())
+    }
+
+    /// Where the alert's episode began (the alert itself if unknown).
+    pub fn start(&self) -> Onset {
+        self.onset.unwrap_or(Onset { index: self.index, timestamp_ns: self.key.timestamp_ns })
     }
 }
 

@@ -60,6 +60,10 @@ pub struct AnomalyRule {
     pub signal_warmup_ns: u64,
     /// The signal baseline averages over about this many recent samples.
     pub signal_memory: u64,
+    /// A signal's excursion (the root-cause onset of a later alert) starts at
+    /// the first sample this many standard deviations from its mean, and ends
+    /// once it is back within half of that.
+    pub onset_z: f64,
     /// Lower bound on a signal's standard deviation, as a fraction of its DBC
     /// range, so a nearly constant signal is not flagged for a tiny step.
     /// Signals with `VAL_` descriptions (enumerations) are not judged.
@@ -87,6 +91,7 @@ impl Default for AnomalyRule {
             signal_z: 6.0,
             signal_warmup: 500,
             signal_warmup_ns: 10_000_000_000,
+            onset_z: 2.0,
             signal_memory: 100_000,
             min_std_fraction: 0.01,
             rate_window_ns: 1_000_000_000,
@@ -190,6 +195,10 @@ impl Twin {
             for st in s.derived.signal_stats.values_mut() {
                 st.since_ns = 0;
             }
+            s.derived.signal_excursion.clear();
+            s.derived.drop_runs.clear();
+            s.derived.proc_episodes.clear();
+            s.derived.last_marker = None;
             s.edge = EdgeCounters::default();
         }
         if !ev.is_synthetic() {
@@ -230,7 +239,8 @@ impl Twin {
         frame.flags = ev.flags;
         frame.data.clear();
         frame.data.extend_from_slice(ev.data());
-        s.can_last_seen.insert(can_key, ev.timestamp_ns);
+        let here = Onset { index, timestamp_ns: ev.timestamp_ns };
+        s.can_last_seen.insert(can_key, here);
         // The id is alive again, so it may time out again later.
         s.derived.can_timed_out.remove(&can_key);
 
@@ -239,19 +249,29 @@ impl Twin {
                 s.derived.can_rates.entry(can_key).or_insert_with(|| RateStats { skip: true, ..Default::default() });
             r.count += 1;
             let judged = r.stats.n >= rule.rate_warmup && r.stats.mean >= rule.can_min_frames;
+            if judged && r.surge.is_none() {
+                // Running ahead of the usual pace for this point of the bucket?
+                let window = rule.rate_window_ns.max(1);
+                let into = ev.timestamp_ns.saturating_sub(s.derived.rate_bucket.unwrap_or(0) * window);
+                let pace = r.stats.mean * (into as f64 / window as f64);
+                if r.count as f64 > pace * SURGE_FACTOR + surge_slack(r.stats.mean) {
+                    r.surge = Some(here);
+                }
+            }
             if judged && !r.high && r.count as f64 > r.stats.mean * rule.can_rate_factor {
                 r.high = true;
-                out.push(Alert {
-                    key: e.key(),
+                out.push(Alert::new(
+                    e.key(),
                     index,
-                    kind: AlertKind::CanRate {
+                    AlertKind::CanRate {
                         can_key,
                         frames: r.count,
                         expected: r.stats.mean,
                         window_ns: rule.rate_window_ns,
                         high: true,
                     },
-                });
+                    Some(r.surge.unwrap_or(here)),
+                ));
             }
         }
 
@@ -263,6 +283,11 @@ impl Twin {
         };
         for (sig, value) in msg.decode(ev.data()) {
             let name = format!("{}.{}", msg.name, sig.name);
+            if let Some(rule) = &self.rules.anomaly {
+                if sig.values.is_empty() && sig.mux != crate::dbc::Mux::Selector {
+                    self.judge_signal(rule, s, e, index, &name, sig, value, out);
+                }
+            }
             let limit = self.rules.signal_limits.get(&name).copied().or_else(|| {
                 (self.rules.use_dbc_ranges && sig.has_range()).then_some(Limit { min: sig.min, max: sig.max })
             });
@@ -274,11 +299,13 @@ impl Twin {
                 if outside {
                     d.range_normal_since.remove(&name);
                     if d.signals_out_of_range.insert(name.clone()) {
-                        out.push(Alert {
-                            key: e.key(),
+                        let onset = d.signal_excursion.get(&name).copied().unwrap_or(here);
+                        out.push(Alert::new(
+                            e.key(),
                             index,
-                            kind: AlertKind::SignalOutOfRange { signal: name.clone(), value, min: l.min, max: l.max },
-                        });
+                            AlertKind::SignalOutOfRange { signal: name.clone(), value, min: l.min, max: l.max, can_key },
+                            Some(onset),
+                        ));
                     }
                 } else if d.signals_out_of_range.contains(&name) {
                     if !well_inside {
@@ -290,11 +317,6 @@ impl Twin {
                             d.range_normal_since.remove(&name);
                         }
                     }
-                }
-            }
-            if let Some(rule) = &self.rules.anomaly {
-                if sig.values.is_empty() && sig.mux != crate::dbc::Mux::Selector {
-                    self.judge_signal(rule, s, e, index, &name, sig, value, out);
                 }
             }
             let sv = s.signals.entry(name).or_default();
@@ -341,15 +363,32 @@ impl Twin {
         let sd = st.std().max(floor).max(1e-9);
         let z = ((value - st.mean) / sd).abs();
         let flagged = d.signals_anomalous.contains(name);
+        if warm {
+            let here = Onset { index, timestamp_ns: ts };
+            if z > rule.onset_z {
+                if !d.signal_excursion.contains_key(name) {
+                    d.signal_excursion.insert(name.to_string(), here);
+                }
+            } else if z <= rule.onset_z / 2.0 && !flagged && !d.signals_out_of_range.contains(name) {
+                d.signal_excursion.remove(name);
+            }
+        }
         if warm && z > rule.signal_z {
             ss.normal_since_ns = 0;
             if !flagged {
                 d.signals_anomalous.insert(name.to_string());
-                out.push(Alert {
-                    key: e.key(),
+                out.push(Alert::new(
+                    e.key(),
                     index,
-                    kind: AlertKind::SignalAnomaly { signal: name.to_string(), value, mean: st.mean, std: sd },
-                });
+                    AlertKind::SignalAnomaly {
+                        signal: name.to_string(),
+                        value,
+                        mean: st.mean,
+                        std: sd,
+                        can_key: e.ev.can_key(),
+                    },
+                    d.signal_excursion.get(name).copied(),
+                ));
             }
             // Anomalous samples are not learned: a fault must not become normal.
             return;
@@ -374,6 +413,13 @@ impl Twin {
     fn on_drop(&self, s: &mut TwinState, e: &StoredEvent, index: u64, out: &mut Vec<Alert>) {
         let ev = &e.ev;
         s.counts.skb_drops += 1;
+        let here = Onset { index, timestamp_ns: ev.timestamp_ns };
+        let run = s.derived.drop_runs.entry(ev.ifindex).or_insert(Episode { start: here, last_ts: 0 });
+        if ev.timestamp_ns.saturating_sub(run.last_ts) > DROP_RUN_GAP_NS {
+            run.start = here;
+        }
+        run.last_ts = ev.timestamp_ns;
+        let run_start = run.start;
         if let Some(rule) = &self.rules.anomaly {
             let d = &mut s.derived;
             let r = d.drop_rates.entry(ev.ifindex).or_insert_with(|| {
@@ -388,16 +434,17 @@ impl Twin {
             r.count += 1;
             if r.stats.n >= rule.rate_warmup && !r.high && r.count as f64 > drop_limit(rule, &r.stats) {
                 r.high = true;
-                out.push(Alert {
-                    key: e.key(),
+                out.push(Alert::new(
+                    e.key(),
                     index,
-                    kind: AlertKind::DropSpike {
+                    AlertKind::DropSpike {
                         ifindex: ev.ifindex,
                         drops: r.count,
                         expected: r.stats.mean,
                         window_ns: rule.rate_window_ns,
                     },
-                });
+                    Some(run_start),
+                ));
             }
         }
         let c = s.drops.entry(ev.ifindex).or_default();
@@ -424,15 +471,12 @@ impl Twin {
             }
             let over = w.len() > rule.max_drops as usize;
             if over && s.derived.drop_burst_active.insert(ev.ifindex) {
-                out.push(Alert {
-                    key: e.key(),
+                out.push(Alert::new(
+                    e.key(),
                     index,
-                    kind: AlertKind::DropBurst {
-                        ifindex: ev.ifindex,
-                        drops: w.len() as u32,
-                        window_ns: rule.window_ns,
-                    },
-                });
+                    AlertKind::DropBurst { ifindex: ev.ifindex, drops: w.len() as u32, window_ns: rule.window_ns },
+                    Some(run_start),
+                ));
             } else if !over {
                 s.derived.drop_burst_active.remove(&ev.ifindex);
             }
@@ -453,6 +497,13 @@ impl Twin {
         }
         p.uid = uid;
         *p.alerts_by_syscall.entry(ev.code).or_default() += 1;
+        let here = Onset { index, timestamp_ns: ev.timestamp_ns };
+        let ep = s.derived.proc_episodes.entry(ev.pid).or_insert(Episode { start: here, last_ts: 0 });
+        if ev.timestamp_ns.saturating_sub(ep.last_ts) > PROC_EPISODE_GAP_NS {
+            ep.start = here;
+        }
+        ep.last_ts = ev.timestamp_ns;
+        let onset = Some(ep.start);
 
         if ev.flags & alert_flags::CONNECT_DENIED != 0 {
             let dest = sockaddr_to_string(ev).unwrap_or_else(|| "?".into());
@@ -460,23 +511,24 @@ impl Twin {
             sock.attempts += 1;
             sock.denied += 1;
             sock.last_ts = ev.timestamp_ns;
-            out.push(Alert { key: e.key(), index, kind: AlertKind::ConnectDenied { pid: ev.pid, comm, dest } });
+            out.push(Alert::new(e.key(), index, AlertKind::ConnectDenied { pid: ev.pid, comm, dest }, onset));
             return;
         }
         if self.rules.ignore_syscalls.contains(&ev.code) {
             return;
         }
-        out.push(Alert {
-            key: e.key(),
+        out.push(Alert::new(
+            e.key(),
             index,
-            kind: AlertKind::Syscall {
+            AlertKind::Syscall {
                 pid: ev.pid,
                 comm,
                 nr: ev.code,
                 uid_mismatch: ev.flags & alert_flags::UID_MISMATCH != 0,
                 high_priority: ev.flags & alert_flags::HIGH_PRIORITY != 0,
             },
-        });
+            onset,
+        ));
     }
 
     fn on_agent_stats(&self, s: &mut TwinState, e: &StoredEvent, index: u64, out: &mut Vec<Alert>) {
@@ -486,6 +538,10 @@ impl Twin {
             return;
         }
         s.arch = ev.payload[agent_stats::ARCH];
+        // Whatever was lost was lost after the previous marker.
+        let here = Onset { index, timestamp_ns: ev.timestamp_ns };
+        let onset = Some(s.derived.last_marker.unwrap_or(here));
+        s.derived.last_marker = Some(here);
         s.edge = EdgeCounters {
             kernel_lost: ev.payload_u64(agent_stats::KERNEL_LOST),
             shed: ev.payload_u64(agent_stats::SHED),
@@ -493,7 +549,7 @@ impl Twin {
         };
         if let Some(th) = self.rules.kernel_loss_threshold {
             if s.edge.kernel_lost >= s.derived.reported_kernel_lost + th.max(1) {
-                out.push(Alert { key: e.key(), index, kind: AlertKind::KernelLoss { lost: s.edge.kernel_lost } });
+                out.push(Alert::new(e.key(), index, AlertKind::KernelLoss { lost: s.edge.kernel_lost }, onset));
                 s.derived.reported_kernel_lost = s.edge.kernel_lost;
             }
         }
@@ -503,11 +559,12 @@ impl Twin {
             let explained = s.edge.explained_gaps();
             let unexplained = s.seq.missing().saturating_sub(explained);
             if unexplained >= s.derived.reported_missing + th.max(1) {
-                out.push(Alert {
-                    key: e.key(),
+                out.push(Alert::new(
+                    e.key(),
                     index,
-                    kind: AlertKind::SequenceGap { missing: s.seq.missing(), explained },
-                });
+                    AlertKind::SequenceGap { missing: s.seq.missing(), explained },
+                    onset,
+                ));
                 s.derived.reported_missing = unexplained;
             }
         }
@@ -518,12 +575,23 @@ impl Twin {
             let Some(&last) = s.can_last_seen.get(&can_key) else {
                 continue;
             };
-            let silent = now.saturating_sub(last);
+            let silent = now.saturating_sub(last.timestamp_ns);
             if silent > timeout && s.derived.can_timed_out.insert(can_key) {
-                out.push(Alert { key: e.key(), index, kind: AlertKind::CanTimeout { can_key, silent_ns: silent } });
+                out.push(Alert::new(e.key(), index, AlertKind::CanTimeout { can_key, silent_ns: silent }, Some(last)));
             }
         }
     }
+}
+
+/// Drops less than this far apart belong to one burst (its onset is the first).
+const DROP_RUN_GAP_NS: u64 = 10_000_000;
+/// Security events of one process less than this far apart are one episode.
+const PROC_EPISODE_GAP_NS: u64 = 60_000_000_000;
+/// A CAN id is surging once its count runs this far ahead of the usual pace.
+const SURGE_FACTOR: f64 = 1.25;
+
+fn surge_slack(mean: f64) -> f64 {
+    (mean * 0.05).max(5.0)
 }
 
 fn drop_limit(rule: &AnomalyRule, st: &RunningStats) -> f64 {
@@ -549,23 +617,28 @@ fn roll_rates(rule: &AnomalyRule, s: &mut TwinState, e: &StoredEvent, index: u64
     let first = cur == d.rate_first_bucket;
     for (&can_key, r) in d.can_rates.iter_mut() {
         let mut low_now = false;
+        if r.count as f64 <= r.stats.mean * SURGE_FACTOR + surge_slack(r.stats.mean) {
+            r.surge = None;
+        }
         for (i, count) in std::iter::once(r.count).chain(std::iter::repeat_n(0, empty as usize)).enumerate() {
             let judged = r.stats.n >= rule.rate_warmup && r.stats.mean >= rule.can_min_frames;
             let low = judged && (count as f64) * rule.can_rate_factor < r.stats.mean;
             let high = judged && count as f64 > r.stats.mean * rule.can_rate_factor;
             if low && !r.low {
                 r.low = true;
-                out.push(Alert {
-                    key: e.key(),
+                out.push(Alert::new(
+                    e.key(),
                     index,
-                    kind: AlertKind::CanRate {
+                    AlertKind::CanRate {
                         can_key,
                         frames: count,
                         expected: r.stats.mean,
                         window_ns: rule.rate_window_ns,
                         high: false,
                     },
-                });
+                    // The silence began after the last frame of the id.
+                    s.can_last_seen.get(&can_key).copied(),
+                ));
             }
             low_now = low;
             let partial = i == 0 && (r.skip || first);

@@ -257,6 +257,7 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/api/gateways/{gw}/state", get(state_at))
         .route("/api/gateways/{gw}/timeline", get(timeline))
         .route("/api/gateways/{gw}/events", get(events))
+        .route("/api/gateways/{gw}/explain", get(explain_alert))
         .route("/api/gateways/{gw}/counterfactual", post(run_counterfactual))
         .with_state(store)
 }
@@ -783,6 +784,50 @@ fn fmt_age(s: f64) -> String {
     } else {
         format!("{:.1} h", s / 3_600.0)
     }
+}
+
+#[derive(Deserialize)]
+struct ExplainQuery {
+    /// Log index of the event that raised the alert.
+    index: u64,
+    /// Alert tag (`signal_anomaly`, ...); the first alert at `index` if absent.
+    tag: Option<String>,
+    /// How far before the origin to look for related and context alerts.
+    #[serde(default = "default_lookback")]
+    lookback_ms: u64,
+}
+
+fn default_lookback() -> u64 {
+    10_000
+}
+
+#[derive(Serialize)]
+struct ExplainResponse {
+    #[serde(flatten)]
+    explanation: edge_twin::Explanation,
+    /// Kernel time between the origin and the alert.
+    lead_ns: u64,
+}
+
+/// Root-cause hint for one alert: where its episode (and the chain of related
+/// alerts before it) began, plus other alerts shortly before.
+async fn explain_alert(
+    State(s): State<AppState>,
+    Path(gw): Path<String>,
+    Query(q): Query<ExplainQuery>,
+) -> Result<Json<ExplainResponse>, ApiError> {
+    let gw = parse_gw(&gw)?;
+    let res = with_part(s, gw, move |part, _| {
+        let marks: Vec<edge_twin::Alert> = part.p.marks().iter().cloned().collect();
+        let target = marks
+            .iter()
+            .rposition(|a| a.index == q.index && q.tag.as_deref().is_none_or(|t| t == a.kind.tag()))
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no alert at event {}", q.index)))?;
+        let e = edge_twin::explain(&marks, target, q.lookback_ms * 1_000_000).expect("target exists");
+        Ok(ExplainResponse { lead_ns: e.alert.key.timestamp_ns.saturating_sub(e.origin.timestamp_ns), explanation: e })
+    })
+    .await?;
+    Ok(Json(res))
 }
 
 #[derive(Deserialize)]

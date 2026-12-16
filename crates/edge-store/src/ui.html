@@ -87,6 +87,14 @@
   .presets { display: flex; gap: 6px; flex-wrap: wrap; }
   .presets button { font-size: 12px; padding: 2px 8px; }
   @media (max-width: 900px) { .cf-cols { grid-template-columns: 1fr; } }
+  #why { margin-bottom: 12px; border-color: #3a4152; }
+  #why .head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  #why .lead { font-size: 14px; margin: 2px 0 8px; }
+  #why .origin { background: #12161e; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 4px; padding: 8px 10px; margin: 6px 0 10px; }
+  #why .origin b { color: var(--text); }
+  #why .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 900px) { #why .cols { grid-template-columns: 1fr; } }
+  .why-btn { font-size: 11px; padding: 0 6px; margin-left: 6px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -117,6 +125,7 @@
   </div>
   <div class="readout" id="readout">No data yet. Start an agent (or <span class="mono">edge-agent --simulate</span>) pointed at this store.</div>
 
+  <section id="why" hidden></section>
   <div class="grid">
     <section><h2>CAN signals</h2><div class="scroll" id="signals"></div></section>
     <section><h2>Alerts at this point</h2><div class="scroll" id="alerts"></div></section>
@@ -196,6 +205,22 @@ const LANES = [
 ];
 const laneOf = (a) => { const t = Object.keys(a.kind)[0]; const i = LANES.findIndex((l) => t in l.tags); return [Math.max(0, i), i >= 0 ? LANES[i].tags[t] : 0]; };
 const LANE_H = 13, LANE_TOP = 6, GUTTER = 66;
+const tagOf = (a) => Object.keys(a.kind)[0].replace(/[A-Z]/g, (m) => "_" + m.toLowerCase()).slice(1);
+const startOf = (a) => a.onset || {index: a.index, timestamp_ns: a.key.timestamp_ns};
+const lead = (a) => (a.key.timestamp_ns - startOf(a).timestamp_ns) / 1e9;
+const ago = (s) => s < 0.001 ? "at the same moment" : s < 1 ? `${(s * 1000).toFixed(0)} ms earlier` : `${s.toFixed(1)} s earlier`;
+/** What the onset of an alert's episode was. */
+function onsetText(a) {
+  const t = Object.keys(a.kind)[0], v = a.kind[t];
+  switch (t) {
+    case "SignalOutOfRange": case "SignalAnomaly": return `${esc(v.signal)} first moved away from its usual values`;
+    case "CanRate": return v.high ? `${canKey(v.can_key)} started arriving faster than usual` : `last frame from ${canKey(v.can_key)} before it went quiet`;
+    case "CanTimeout": return `last frame from ${canKey(v.can_key)} before it went silent`;
+    case "DropBurst": case "DropSpike": return `first drop of the burst on if ${v.ifindex}`;
+    case "Syscall": case "ConnectDenied": return `first flagged event of ${esc(v.comm)} (pid ${v.pid}) in this episode`;
+    default: return "the agent's previous stats marker: the loss happened after it";
+  }
+}
 
 /** Draw alert markers in lanes on a 2D context; returns hit boxes for tooltips. */
 function drawMarks(g, list, x, top, laneH = LANE_H) {
@@ -228,7 +253,9 @@ function showTip(e, hits) {
   if (!best) { tip.hidden = true; return null; }
   const [title, detail] = alertText(best.a);
   const [lane, learned] = laneOf(best.a);
-  tip.innerHTML = `<b style="color:${LANES[lane].color}">${title}</b>${detail}<div class="dim">event #${fmtN(best.a.index)} · ${secs(best.a.key.timestamp_ns)} · ${learned ? "learned baseline" : "fixed rule"}</div>`;
+  const l = lead(best.a);
+  tip.innerHTML = `<b style="color:${LANES[lane].color}">${title}</b>${detail}<div class="dim">event #${fmtN(best.a.index)} · ${secs(best.a.key.timestamp_ns)} · ${learned ? "learned baseline" : "fixed rule"}</div>` +
+    (l > 0 ? `<div class="dim">began at event #${fmtN(startOf(best.a).index)}, ${ago(l)} · click for the root-cause hint</div>` : `<div class="dim">click for the root-cause hint</div>`);
   tip.hidden = false;
   tip.style.left = Math.min(window.innerWidth - 370, e.clientX + 12) + "px"; tip.style.top = (e.clientY + 14) + "px";
   return best;
@@ -237,7 +264,7 @@ function alertRows(list) {
   return list.map((a) => {
     const [title, detail] = alertText(a);
     const [lane, learned] = laneOf(a);
-    return `<tr class="click" data-index="${a.index + 1}" title="Kernel time ${secs(a.key.timestamp_ns)}: click to jump here"><td style="color:${LANES[lane].color}">${learned ? "◆" : "▮"} ${title}<div class="dim mono">#${fmtN(a.index)}</div></td><td class="wrap">${detail}</td></tr>`;
+    return `<tr class="click" data-index="${a.index + 1}" data-alert="${a.index}" data-tag="${tagOf(a)}" title="Kernel time ${secs(a.key.timestamp_ns)}: click to jump here and see where it began"><td style="color:${LANES[lane].color}">${learned ? "◆" : "▮"} ${title}<div class="dim mono">#${fmtN(a.index)}</div></td><td class="wrap">${detail}</td></tr>`;
   });
 }
 
@@ -264,6 +291,14 @@ function drawTimeline() {
     g.fillRect(x0, base - 40, x1 - x0 - 0.5, 40);
     const dr = s.drops / Math.max(1, s.to - s.from) / maxDropRate;
     if (s.drops) { g.fillStyle = "rgba(224,102,79,0.85)"; g.fillRect(x0, base - 40 - dr * 40, x1 - x0 - 0.5, dr * 40); }
+  }
+  if (whyFor) {
+    const a = (timeline.marks || []).find((m) => m.index === whyFor.index && tagOf(m) === whyFor.tag);
+    if (a) {
+      const [lane] = laneOf(a), y = LANE_TOP + lane * LANE_H + LANE_H / 2, x0 = x(startOf(a).index), x1 = x(a.index);
+      g.fillStyle = "rgba(90,169,255,.18)"; g.fillRect(x0, 0, Math.max(2, x1 - x0), h - 18);
+      g.strokeStyle = "#5aa9ff"; g.lineWidth = 1.5; g.beginPath(); g.moveTo(x0, y - 5); g.lineTo(x0, y + 5); g.moveTo(x0, y); g.lineTo(x1, y); g.stroke();
+    }
   }
   tlHits = drawMarks(g, timeline.marks || timeline.alerts, x, LANE_TOP);
   g.fillStyle = "#8a93a3"; g.font = "11px ui-sans-serif, system-ui";
@@ -378,11 +413,41 @@ const tlSeek = (e) => {
   const r = $("tl").getBoundingClientRect(), my = e.clientY - r.top;
   const hit = my < LANE_TOP + LANES.length * LANE_H ? showTip(e, tlHits) : null;
   seekIndex(hit ? hit.a.index + 1 : Math.min(1, (e.clientX - r.left - 1) / (r.width - GUTTER)) * len);
+  if (hit) explainAlert(hit.a.index, tagOf(hit.a));
 };
 $("tl").onmousemove = (e) => { const r = $("tl").getBoundingClientRect(); if (e.clientY - r.top < LANE_TOP + LANES.length * LANE_H + 4) showTip(e, tlHits); else $("tip").hidden = true; };
 $("tl").onmouseleave = () => { $("tip").hidden = true; };
 $("tl").onmousedown = (e) => { tlSeek(e); const mv = (ev) => tlSeek(ev); window.addEventListener("mousemove", mv); window.addEventListener("mouseup", () => window.removeEventListener("mousemove", mv), {once: true}); };
-document.addEventListener("click", (e) => { const tr = e.target.closest("tr[data-index]"); if (tr) seekIndex(Number(tr.dataset.index)); });
+document.addEventListener("click", (e) => {
+  const tr = e.target.closest("tr[data-index]");
+  if (!tr) return;
+  seekIndex(Number(tr.dataset.index));
+  if (tr.dataset.alert && !tr.closest("#why") && !tr.closest("#cf-out")) explainAlert(Number(tr.dataset.alert), tr.dataset.tag);
+});
+let whyFor = null;
+async function explainAlert(index, tag) {
+  whyFor = {index, tag};
+  let e;
+  try { e = await api(`/api/gateways/${gw}/explain?index=${index}&tag=${tag}`); }
+  catch (err) { $("why").hidden = false; $("why").innerHTML = `<h2>Root-cause hint</h2><div class="empty">${esc(err.message)}</div>`; return; }
+  const [title, detail] = alertText(e.alert), [lane] = laneOf(e.alert);
+  const [ot, od] = alertText(e.origin_alert), [olane] = laneOf(e.origin_alert);
+  const row = (a) => { const [t, d] = alertText(a), [ln, lr] = laneOf(a), st = startOf(a);
+    return `<tr class="click" data-index="${st.index + 1}" title="Click to jump to where it began"><td style="color:${LANES[ln].color}">${lr ? "◆" : "▮"} ${t}<div class="dim mono">began #${fmtN(st.index)} · raised #${fmtN(a.index)}</div></td><td class="wrap">${d}<div class="dim">${onsetText(a)}</div></td></tr>`; };
+  const others = e.chain.filter((a) => a.index !== e.alert.index || tagOf(a) !== tagOf(e.alert));
+  $("why").hidden = false;
+  $("why").innerHTML = `<div class="head"><h2>Root-cause hint</h2><button id="why-close">Close</button></div>
+    <div class="lead"><span style="color:${LANES[lane].color}">${title}</span> ${detail} <span class="dim mono">#${fmtN(e.alert.index)}</span></div>
+    <div class="origin">Probably began at <b>event #${fmtN(e.origin.index)}</b> (${secs(e.origin.timestamp_ns)}), <b>${ago(e.lead_ns / 1e9)}</b>: ${onsetText(e.origin_alert)}${e.origin_alert.index !== e.alert.index || tagOf(e.origin_alert) !== tagOf(e.alert) ? `, which later raised <span style="color:${LANES[olane].color}">${ot}</span> <span class="dim">${od}</span>` : ""}.
+      <button id="why-jump" style="margin-left:8px">Jump to where it began</button></div>
+    <div class="cols">
+      <div><h2>Linked alerts (${esc(e.entity)})</h2>${table(["Alert", "Detail"], others.map(row), {empty: "No other alerts about this before it."})}</div>
+      <div><h2>Other alerts in the ${(e.lookback_ns / 1e9).toFixed(0)} s before</h2>${table(["Alert", "Detail"], e.context.map(row), {empty: "Nothing else happened shortly before."})}</div>
+    </div>`;
+  $("why-close").onclick = () => { $("why").hidden = true; whyFor = null; drawTimeline(); };
+  $("why-jump").onclick = () => seekIndex(e.origin.index + 1);
+  drawTimeline();
+}
 window.addEventListener("keydown", (e) => {
   if (e.target.matches("input, textarea, select")) return;
   const step = e.shiftKey ? 1000 : 1;

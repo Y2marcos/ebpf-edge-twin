@@ -254,3 +254,47 @@ fn learned_baselines_catch_what_fixed_limits_miss() {
     assert!(noise.is_empty(), "{noise:?}");
     assert_eq!(seen, ["0x123 high", "0x1A0 low", "EngineData.CoolantTemp", "EngineData.EngineSpeed", "if 2"]);
 }
+
+#[test]
+fn root_cause_hints_point_at_where_each_story_began() {
+    let (log, _snaps, twin) = build(300_000, 30, SnapshotPolicy::default());
+    let inc = Incident::spread_over(30_000_000_000);
+    let start = SynthConfig::default().start_ns;
+    let mut s = TwinState::default();
+    let mut alerts = Vec::new();
+    log.visit(0..log.len(), &mut |e| twin.apply_into(&mut s, e, &mut alerts)).unwrap();
+    let pos = |tag: &str, subject: &str| {
+        alerts.iter().position(|a| a.kind.tag() == tag && a.kind.subject().starts_with(subject)).expect(subject)
+    };
+    let rel = |o: Onset| o.timestamp_ns - start;
+    let ms = 1_000_000u64;
+    let why = |i: usize| explain(&alerts, i, 10_000_000_000).unwrap();
+
+    // Overheating: the out-of-range alert fires at 110 degC, but the episode
+    // began when the temperature first left its usual band, right after the
+    // fault started; the anomaly alert is in the same chain.
+    let e = why(pos("signal_out_of_range", "EngineData.CoolantTemp"));
+    assert!(rel(e.origin) >= inc.overheat_at_ns && rel(e.origin) < inc.overheat_at_ns + 500 * ms, "{}", rel(e.origin));
+    assert!(e.alert.key.timestamp_ns - e.origin.timestamp_ns > 1_500 * ms);
+    assert!(e.chain.iter().any(|a| a.kind.tag() == "signal_anomaly"));
+    assert_eq!(e.entity, "EngineData.CoolantTemp");
+
+    // Spoofing: the flood alert fires once the count doubles, but the chain
+    // (same CAN id) leads back to the first spoofed frame, flagged by its rpm.
+    let e = why(pos("can_rate", "0x123 high"));
+    assert!(rel(e.origin) >= inc.spoof_at_ns && rel(e.origin) < inc.spoof_at_ns + ms, "{}", rel(e.origin));
+    assert_eq!(e.origin_alert.kind.tag(), "signal_anomaly");
+
+    // Silence: the episode began after the last frame of the id.
+    let e = why(pos("can_rate", "0x1A0 low"));
+    assert!(rel(e.origin) <= inc.silence_at_ns && rel(e.origin) + 2 * ms > inc.silence_at_ns, "{}", rel(e.origin));
+
+    // Drop burst: the first drop of the run, not the drop that crossed a limit.
+    let e = why(pos("drop_spike", "if 2"));
+    assert!(rel(e.origin) >= inc.drop_burst_at_ns && rel(e.origin) < inc.drop_burst_at_ns + ms, "{}", rel(e.origin));
+
+    // Intrusion: the denied connect leads back to the execve of the same pid.
+    let e = why(pos("connect_denied", "pid 4242"));
+    assert_eq!(e.origin_alert.kind.tag(), "syscall");
+    assert_eq!(e.entity, "pid 4242");
+}

@@ -4,15 +4,19 @@
 //! * [`replay`] adds snapshots, sub-second seeking, scrubbing and
 //!   counterfactual replay against modified rules.
 //! * [`dbc`] decodes CAN signals from a DBC file.
+//! * [`explain`] turns the onsets recorded with every alert into root-cause
+//!   hints.
 //!
 //! The crate does no I/O and never reads a clock; storage is behind the
 //! [`replay::EventLog`] and [`replay::SnapshotStore`] traits.
 
 pub mod dbc;
 pub mod engine;
+pub mod explain;
 pub mod replay;
 pub mod state;
 pub mod syscalls;
+pub mod text;
 
 pub use dbc::Dbc;
 pub use engine::{Limit, Rules, Twin};
@@ -20,7 +24,9 @@ pub use replay::{
     counterfactual, replay_from_genesis, CounterfactualReport, EventLog, MemLog, MemSnapshots, Replayer,
     SeekStats, SnapshotBuilder, SnapshotPolicy, SnapshotSink, SnapshotStore,
 };
-pub use state::{Alert, AlertKind, TwinState};
+pub use explain::{explain, Explanation};
+pub use state::{Alert, AlertKind, Onset, TwinState};
+pub use text::describe;
 pub use syscalls::{arch_name, syscall_name};
 
 /// The sample DBC shipped in `deploy/twin/gateway.dbc` (matches the synthetic
