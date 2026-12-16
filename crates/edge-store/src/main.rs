@@ -60,6 +60,10 @@ struct Args {
     /// Events per log segment, the unit of packing and retention.
     #[arg(long, default_value_t = edge_store::log::DEFAULT_SEGMENT_EVENTS)]
     segment_events: u64,
+    /// Alert notifications (Slack, webhooks, email): a TOML file, see
+    /// deploy/alerts.example.toml.
+    #[arg(long)]
+    alerts: Option<PathBuf>,
     /// How often packing and retention run, in seconds.
     #[arg(long, default_value_t = 10)]
     maintain_secs: u64,
@@ -101,6 +105,12 @@ async fn main() -> anyhow::Result<()> {
             store = store.with_tokens(t);
         }
         None => tracing::warn!("no --tokens file: any client can write to the store"),
+    }
+    if let Some(p) = &args.alerts {
+        let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        let cfg = edge_store::notify::AlertsConfig::parse(&text).with_context(|| format!("parsing {}", p.display()))?;
+        tracing::info!(sinks = cfg.sinks.len(), "alert notifications enabled");
+        store = store.with_notifier(edge_store::notify::Notifier::start(cfg));
     }
     let store = Arc::new(store);
 

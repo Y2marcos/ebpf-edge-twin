@@ -27,6 +27,7 @@ pub struct Store {
     /// gateways are accepted.
     tokens: Option<BTreeMap<u64, Vec<u8>>>,
     pub(crate) counters: Counters,
+    notifier: Option<crate::notify::Notifier>,
 }
 
 /// Store-wide counters for /metrics.
@@ -194,7 +195,34 @@ impl Store {
             latency: Mutex::default(),
             tokens: None,
             counters: Counters::default(),
+            notifier: None,
         })
+    }
+
+    /// Send live alerts to Slack, webhooks or email.
+    pub fn with_notifier(mut self, n: crate::notify::Notifier) -> Self {
+        self.notifier = Some(n);
+        self
+    }
+
+    pub fn notifier(&self) -> Option<&crate::notify::Notifier> {
+        self.notifier.as_ref()
+    }
+
+    /// Hand alerts raised since the last call to the notifier.
+    fn dispatch(&self, p: &mut Partition) {
+        let fresh = p.take_fresh_alerts();
+        let Some(n) = &self.notifier else {
+            return;
+        };
+        if fresh.is_empty() {
+            return;
+        }
+        let (gw, arch, m2w) = (p.meta.gateway_id, p.head().arch, p.meta.mono_to_wall_ns);
+        let marks = p.marks_slice();
+        for a in &fresh {
+            n.notify(crate::notify::Notification::new(gw, a, marks, arch, m2w, n.public_url.as_deref()));
+        }
     }
 
     /// Require signed batches from these gateways only.
@@ -246,6 +274,7 @@ impl Store {
         let mut part = part.lock().unwrap();
         part.last_ingest = Instant::now();
         let out = part.p.ingest(&batch)?;
+        self.dispatch(&mut part.p);
         if out == IngestOutcome::OutOfOrder {
             self.counters.out_of_order.fetch_add(1, Ordering::Relaxed);
             return Ok(Ingested::OutOfOrder(h.batch_id));
@@ -269,6 +298,7 @@ impl Store {
                 if let Err(e) = p.p.flush(true) {
                     tracing::error!("idle flush failed: {e}");
                 }
+                self.dispatch(&mut p.p);
             }
         }
     }
@@ -334,6 +364,8 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/api/gateways/{gw}/events", get(events))
         .route("/api/gateways/{gw}/explain", get(explain_alert))
         .route("/api/gateways/{gw}/counterfactual", post(run_counterfactual))
+        .route("/api/notify", get(notify_status))
+        .route("/api/notify/test", post(notify_test))
         .with_state(store)
 }
 
@@ -473,6 +505,25 @@ async fn prometheus(State(s): State<AppState>) -> Result<Response, ApiError> {
                 ("{quantile=\"1\"}".into(), l.max_ms / 1e3),
             ],
         );
+
+        if let Some(n) = s.notifier() {
+            let st = n.status();
+            let mut rows = Vec::new();
+            for k in &st.sinks {
+                for (result, v) in
+                    [("sent", k.sent), ("failed", k.failed), ("rate_limited", k.rate_limited), ("queue_full", k.queue_full)]
+                {
+                    rows.push((format!("{{sink=\"{}\",kind=\"{}\",result=\"{result}\"}}", k.name, k.kind), v as f64));
+                }
+            }
+            metric("edge_store_notifications_total", "counter", "Alert notifications by sink and result.", &rows);
+            metric(
+                "edge_store_notifications_folded_total",
+                "counter",
+                "Repeats of an alert folded into its next notification.",
+                &one(st.folded),
+            );
+        }
 
         let parts: Vec<_> = s.parts.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
         let mut rows: BTreeMap<&str, Vec<(String, f64)>> = BTreeMap::new();
@@ -945,6 +996,40 @@ async fn explain_alert(
     })
     .await?;
     Ok(Json(res))
+}
+
+async fn notify_status(State(s): State<AppState>) -> Result<Json<crate::notify::NotifyStatus>, ApiError> {
+    let n = s.notifier().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no --alerts file configured".into()))?;
+    Ok(Json(n.status()))
+}
+
+/// Send a test notification to every sink (the newest alert of any gateway,
+/// or a made-up one when there is none yet).
+async fn notify_test(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let s2 = s.clone();
+    let note = tokio::task::spawn_blocking(move || {
+        let parts: Vec<_> = s2.parts.lock().unwrap().values().cloned().collect();
+        let mut best: Option<crate::notify::Notification> = None;
+        for p in parts {
+            let mut p = p.lock().unwrap();
+            let Some(a) = p.p.marks().back().cloned() else { continue };
+            let (gw, arch, m2w) = (p.p.meta.gateway_id, p.p.head().arch, p.p.meta.mono_to_wall_ns);
+            let url = s2.notifier().and_then(|n| n.public_url.clone());
+            let n = crate::notify::Notification::new(gw, &a, p.p.marks_slice(), arch, m2w, url.as_deref());
+            if best.as_ref().is_none_or(|b| n.event_wall_ns > b.event_wall_ns) {
+                best = Some(n);
+            }
+        }
+        best.unwrap_or_else(|| {
+            let a = edge_twin::Alert::new(EventKey::default(), 0, edge_twin::AlertKind::KernelLoss { lost: 0 }, None);
+            crate::notify::Notification::new(0, &a, std::slice::from_ref(&a), 0, wall_ns() as i64, None)
+        })
+    })
+    .await?;
+    let n = s.notifier().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no --alerts file configured".into()))?;
+    let sinks = n.status().sinks.len();
+    n.notify(crate::notify::Notification { test: true, ..note });
+    Ok(Json(serde_json::json!({ "queued_for_sinks": sinks })))
 }
 
 #[derive(Deserialize)]

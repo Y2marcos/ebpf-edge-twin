@@ -84,6 +84,18 @@ jobs:
           assert fleet["00c0ffee00000003"]["health"] == "ok"
           assert fleet["00c0ffee00000004"]["health"] == "degraded"
           assert fleet["00c0ffee00000004"]["kernel_lost"] > 0'
+      - name: Live alerts reach the webhook receiver, signed and with root-cause hints
+        run: |
+          for i in $(seq 60); do
+            n=$(curl -sf localhost:8080/count | python3 -c 'import json,sys; print(json.load(sys.stdin)["ok"])' || echo 0)
+            [ "$n" -gt 0 ] && break
+            sleep 2
+          done
+          curl -sf localhost:7070/api/notify | python3 -m json.tool
+          curl -sf localhost:8080/count
+          docker compose logs alert-sink | tail -20
+          curl -sf localhost:8080/count | python3 -c 'import json,sys; c = json.load(sys.stdin); assert c["ok"] > 0 and c["bad_signature"] == 0, c'
+          curl -sf localhost:7070/metrics | grep 'edge_store_notifications_total{sink="demo-webhook",kind="webhook",result="sent"}'
       - if: always()
         run: docker compose logs --tail 50
 

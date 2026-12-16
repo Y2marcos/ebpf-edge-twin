@@ -1,6 +1,7 @@
 //! Event store: append-only per-gateway logs, snapshots and the twin API.
 pub mod log;
 pub mod mqttsn;
+pub mod notify;
 pub mod partition;
 pub mod server;
 pub mod snapshots;

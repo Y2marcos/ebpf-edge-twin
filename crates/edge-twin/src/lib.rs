@@ -26,7 +26,7 @@ pub use replay::{
 };
 pub use explain::{explain, Explanation};
 pub use state::{Alert, AlertKind, Onset, TwinState};
-pub use text::describe;
+pub use text::{describe, onset_text};
 pub use syscalls::{arch_name, syscall_name};
 
 /// The sample DBC shipped in `deploy/twin/gateway.dbc` (matches the synthetic

@@ -139,10 +139,15 @@ pub struct Partition {
     ingest_hist: VecDeque<(u64, u64)>,
     pub retention: RetentionState,
     marks_bytes: u64,
+    /// Alerts raised by live ingest since the last [`Partition::take_fresh_alerts`]
+    /// (not the ones re-raised while rebuilding the head on open).
+    fresh: Vec<Alert>,
 }
 
 /// Alerts kept in memory for the timeline.
 const MAX_MARKS: usize = 20_000;
+/// Live alerts waiting to be handed to the notifier.
+const MAX_FRESH: usize = 10_000;
 /// Seconds of ingest history kept for the fleet view.
 const INGEST_HISTORY_S: u64 = 120;
 
@@ -250,7 +255,18 @@ impl Partition {
             ingest_hist: VecDeque::new(),
             retention,
             marks_bytes,
+            fresh: Vec::new(),
         })
+    }
+
+    /// Alerts raised by live ingest since the last call, oldest first.
+    pub fn take_fresh_alerts(&mut self) -> Vec<Alert> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// All alerts in memory as one slice (for root-cause hints).
+    pub fn marks_slice(&mut self) -> &[Alert] {
+        self.marks.make_contiguous()
     }
 
     /// Live state at the head of the committed log.
@@ -400,6 +416,9 @@ impl Partition {
             self.marks_file.write_all(&text)?;
             self.marks_bytes += text.len() as u64;
             self.marks_total += alerts.len() as u64;
+            if self.fresh.len() < MAX_FRESH {
+                self.fresh.extend(alerts.iter().take(MAX_FRESH - self.fresh.len()).cloned());
+            }
             self.marks.extend(alerts);
             while self.marks.len() > MAX_MARKS {
                 self.marks.pop_front();

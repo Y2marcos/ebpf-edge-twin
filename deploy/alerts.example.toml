@@ -1,0 +1,51 @@
+# Alert notifications for edge-store: edge-store --alerts /etc/edge-twin/alerts.toml
+#
+# Every alert the production rules raise on live data is sent to each sink
+# whose filters match, with a plain-text description, the root-cause hint
+# (where the episode began) and a link into the twin UI. Alerts re-raised
+# while the store replays its log after a restart are not sent again.
+#
+# ${NAME} in any string is replaced by the environment variable NAME, so
+# secrets can stay out of this file (systemd: EnvironmentFile=).
+
+# Base URL of the store's web UI, for "Open in the twin" links.
+public_url = "https://twin.example.com"
+
+# The same alert (gateway, kind and subject, e.g. one signal) raised again
+# within this many seconds is counted and mentioned in its next notification.
+repeat_after_secs = 300
+
+# Slack incoming webhook (https://api.slack.com/messaging/webhooks).
+[[sink]]
+name = "ops-slack"
+kind = "slack"
+url = "${SLACK_WEBHOOK_URL}"
+# Optional filters: alert tags and gateway ids. Tags: syscall, connect_denied,
+# drop_burst, drop_spike, signal_out_of_range, signal_anomaly, can_timeout,
+# can_rate, sequence_gap, kernel_loss.
+exclude_tags = ["syscall"]
+max_per_minute = 20
+
+# Any HTTP endpoint: POST of the notification as JSON. With a secret, the
+# body's HMAC-SHA256 is sent as "X-Edge-Twin-Signature: sha256=<hex>".
+[[sink]]
+name = "incident-webhook"
+kind = "webhook"
+url = "https://ops.example.com/hooks/edge-twin"
+secret = "${EDGE_WEBHOOK_SECRET}"
+headers = { "X-Source" = "edge-store" }
+tags = ["connect_denied", "signal_out_of_range", "can_rate"]
+
+# Email over SMTP. tls = "starttls" (port 587), "tls" (465) or "none" (25,
+# local relays only).
+[[sink]]
+name = "oncall-mail"
+kind = "email"
+smtp = "smtp.example.com:587"
+tls = "starttls"
+username = "twin@example.com"
+password = "${SMTP_PASSWORD}"
+from = "Edge twin <twin@example.com>"
+to = ["oncall@example.com"]
+gateways = ["00c0ffee00000002"]
+max_per_minute = 5

@@ -408,7 +408,10 @@ async function tick() {
 }
 
 $("gw").onchange = (e) => { gw = e.target.value; $("cf-to").value = ""; history.replaceState(null, "", `#twin/${gw}`); setLive(true); tick(); };
-window.addEventListener("hashchange", () => { const m = location.hash.match(/^#(fleet|twin)(?:\/([0-9a-f]{16}))?/); if (m) { if (m[2] && m[2] !== gw) { gw = m[2]; $("gw").value = gw; $("cf-to").value = ""; setLive(true); } setView(m[1]); tick(); } });
+// #fleet, #twin/<gateway>, or #twin/<gateway>/<event index>/<alert tag> (links in notifications).
+const HASH = /^#(fleet|twin)(?:\/([0-9a-f]{16}))?(?:\/(\d+))?(?:\/([a-z_]+))?/;
+const openLink = (m) => { if (m && m[3]) { seekIndex(Number(m[3]) + 1); if (m[4]) explainAlert(Number(m[3]), m[4]); } };
+window.addEventListener("hashchange", () => { const m = location.hash.match(HASH); if (m) { if (m[2] && m[2] !== gw) { gw = m[2]; $("gw").value = gw; $("cf-to").value = ""; setLive(true); } setView(m[1]); tick().then(() => openLink(m)); } });
 $("slider").oninput = (e) => seekIndex(Number(e.target.value));
 document.querySelectorAll("[data-step]").forEach((b) => b.onclick = () => seekIndex(cursor + Number(b.dataset.step)));
 $("live").onclick = () => { setLive(!live); if (live) tick(); };
@@ -579,11 +582,11 @@ function setView(v) {
 document.querySelectorAll("nav [data-view]").forEach((b) => b.onclick = () => setView(b.dataset.view));
 
 {
-  const m = location.hash.match(/^#(fleet|twin)(?:\/([0-9a-f]{16}))?/);
+  const m = location.hash.match(HASH);
   if (m && m[2]) gw = m[2];
   setView(m ? m[1] : "twin");
+  tick().then(() => openLink(m));
 }
-tick();
 setInterval(() => { if (view === "fleet") renderFleet().catch(console.error); else if (live) tick(); }, 1000);
 </script>
 </body>

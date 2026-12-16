@@ -1,0 +1,12 @@
+# Demo alert routing: every live alert goes to the alert-sink container,
+# which prints it (docker compose logs -f alert-sink). See
+# deploy/alerts.example.toml for Slack and email.
+public_url = "http://localhost:7070"
+repeat_after_secs = 60
+
+[[sink]]
+name = "demo-webhook"
+kind = "webhook"
+url = "http://alert-sink:8080/alerts"
+secret = "demo-webhook-secret-for-this-demo-only"
+max_per_minute = 120

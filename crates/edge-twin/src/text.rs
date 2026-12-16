@@ -82,3 +82,26 @@ pub fn describe(alert: &Alert, arch: u8) -> (String, String) {
         ),
     }
 }
+
+/// How the episode behind `alert` began, in words (the root-cause hint).
+pub fn onset_text(alert: &Alert) -> String {
+    match &alert.kind {
+        AlertKind::SignalOutOfRange { signal, .. } | AlertKind::SignalAnomaly { signal, .. } => {
+            format!("{signal} first moved away from its usual values")
+        }
+        AlertKind::CanRate { can_key, high: true, .. } => {
+            format!("{} started arriving faster than usual", can_name(*can_key))
+        }
+        AlertKind::CanRate { can_key, .. } => format!("last frame from {} before it went quiet", can_name(*can_key)),
+        AlertKind::CanTimeout { can_key, .. } => format!("last frame from {} before it went silent", can_name(*can_key)),
+        AlertKind::DropBurst { ifindex, .. } | AlertKind::DropSpike { ifindex, .. } => {
+            format!("first drop of the burst on if {ifindex}")
+        }
+        AlertKind::Syscall { pid, comm, .. } | AlertKind::ConnectDenied { pid, comm, .. } => {
+            format!("first flagged event of {comm} (pid {pid}) in this episode")
+        }
+        AlertKind::SequenceGap { .. } | AlertKind::KernelLoss { .. } => {
+            "the agent's previous stats marker: the loss happened after it".into()
+        }
+    }
+}
