@@ -171,12 +171,21 @@ jobs:
             --probes x86_64=/etc/edge-demo/ci-probes.o --notes "CI: probes"
           wait_for 2
           curl -sf localhost:7070/api/ota | python3 -m json.tool
-          curl -sf localhost:7070/api/fleet | python3 -c '
+          # The fleet view learns the new epoch from the first events recorded
+          # in it, which may still be in the gateways' WALs: allow a moment.
+          for i in $(seq 30); do
+            curl -sf localhost:7070/api/fleet | python3 -c '
           import json, sys
+          bad = []
           for g in json.load(sys.stdin):
               if g["id"] in ("00c0ffee00000002", "00c0ffee00000003", "00c0ffee00000004"):
                   print(g["id"], "epoch", g["epoch"], "ota", g["ota"]["version"], g["ota"]["detail"])
-                  assert g["ota"]["epoch"] == g["epoch"] >= 2, g'
+                  if not g["ota"]["epoch"] == g["epoch"] >= 2:
+                      bad.append(g["id"])
+          sys.exit(1 if bad else 0)' && break
+            [ "$i" = 30 ] && exit 1
+            sleep 1
+          done
           docker compose exec -T store edge-ota list --dir /data/ota
       - if: always()
         run: docker compose logs --tail 50
