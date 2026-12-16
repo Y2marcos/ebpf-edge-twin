@@ -39,4 +39,4 @@ CONFFILES:${PN} = "${sysconfdir}/edge-agent/agent.toml"
 RPROVIDES:${PN} = "edge-agent"
 RCONFLICTS:${PN} = "edge-agent"
 # Prebuilt and stripped; the eBPF object is BPF bytecode, not a target ELF.
-INSANE_SKIP:${PN} += "already-stripped arch ldflags"
+INSANE_SKIP:${PN} += "already-stripped arch ldflags buildpaths"

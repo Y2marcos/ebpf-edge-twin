@@ -5,3 +5,4 @@
 /dist
 deploy/demo/ci-probes.o
 docs/book/book/
+build/

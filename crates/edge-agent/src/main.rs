@@ -169,12 +169,27 @@ async fn main() -> anyhow::Result<()> {
         notify.clone(),
     );
 
+    // Stop on Ctrl-C, SIGTERM (systemd) or after --run-for; then seal the
+    // last batch and give the uplink a moment to deliver what is pending.
     let stop = async {
-        match args.run_for {
-            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
+        let run_for = async {
+            match args.run_for {
+                Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+                None => std::future::pending().await,
             }
+        };
+        let term = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut s) => {
+                    s.recv().await;
+                }
+                Err(_) => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = run_for => {}
+            _ = tokio::signal::ctrl_c() => tracing::info!("interrupted, stopping"),
+            _ = term => tracing::info!("terminated, stopping"),
         }
     };
 

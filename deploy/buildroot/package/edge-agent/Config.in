@@ -15,5 +15,17 @@ config BR2_PACKAGE_EDGE_AGENT
 
 	  https://github.com/Y2marcos/ebpf-edge-twin
 
+if BR2_PACKAGE_EDGE_AGENT
+
+config BR2_PACKAGE_EDGE_AGENT_PROBES_FILE
+	string "eBPF object (empty: from the release tarball)"
+	help
+	  Path on the build host to an edge-probes object built for the
+	  target architecture with scripts/build-probes.sh. When empty,
+	  the object is taken from the release tarball of the same
+	  version.
+
+endif
+
 comment "edge-agent needs an aarch64 or x86_64 toolchain with threads"
 	depends on !(BR2_aarch64 || BR2_x86_64) || !BR2_TOOLCHAIN_HAS_THREADS

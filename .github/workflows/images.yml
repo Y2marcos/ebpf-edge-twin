@@ -1,0 +1,118 @@
+name: images
+
+# Gateway images: a Buildroot image with the agent compiled from source and a
+# Yocto (Poky scarthgap) image with the edge-agent-bin recipe, both for
+# aarch64. Each is booted in QEMU, where its own kernel loads the real eBPF
+# probes and the agent streams CAN frames, drops and syscall alerts to a
+# store on the runner (scripts/image-test.sh). Slow (an hour or more), so it
+# runs weekly, on demand, and when the image recipes change.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+  push:
+    branches: [main, features]
+    paths:
+      - deploy/buildroot/**
+      - deploy/yocto/**
+      - deploy/kernel/**
+      - scripts/buildroot-image.sh
+      - scripts/yocto-image.sh
+      - scripts/image-test*.sh
+      - .github/workflows/images.yml
+
+jobs:
+  tarballs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Install zig, cargo-zigbuild and bpf-linker
+        run: |
+          pip install ziglang cargo-zigbuild
+          curl -sSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | zstd -d | sudo tar -x -C /usr/local/bin
+      - run: rustup default stable && scripts/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-inputs
+          path: dist/*.tar.gz
+
+  buildroot:
+    needs: tarballs
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-inputs
+          path: dist
+      - name: Free disk space and install build dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libncurses-dev bc bison flex cpio rsync unzip file wget python3 libssl-dev libelf-dev qemu-system-arm
+          sudo mkdir -p /mnt/build && sudo chown "$USER" /mnt/build
+          df -h / /mnt
+      - name: Unpack the release tarballs
+        run: |
+          mkdir -p /mnt/build/a64 /mnt/build/x64
+          tar xzf dist/*-aarch64-linux-gnu.tar.gz -C /mnt/build/a64 --strip-components 1
+          tar xzf dist/*-x86_64-linux-gnu.tar.gz -C /mnt/build/x64 --strip-components 1
+      - uses: actions/cache@v4
+        with:
+          path: /mnt/build/buildroot/dl
+          key: buildroot-dl-${{ hashFiles('deploy/buildroot/configs/*') }}
+          restore-keys: buildroot-dl-
+      - name: Build the image (agent from source, Buildroot 2026.11)
+        env:
+          BUILD: /mnt/build
+          PROBES: /mnt/build/a64/lib/edge-agent/edge-probes
+        run: scripts/buildroot-image.sh
+      - name: Boot it and load the probes on its arm64 kernel
+        env:
+          STORE_BIN: /mnt/build/x64/bin/edge-store
+        run: scripts/image-test.sh buildroot /mnt/build/br-aarch64/images
+
+  yocto:
+    needs: tarballs
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-inputs
+          path: dist
+      - name: Free disk space and install Yocto host dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gawk wget git diffstat unzip texinfo gcc build-essential chrpath socat cpio \
+            python3 python3-pip python3-pexpect xz-utils debianutils iputils-ping python3-git python3-jinja2 \
+            python3-subunit python3-websockets zstd lz4 file locales libacl1 qemu-system-arm
+          sudo locale-gen en_US.UTF-8
+          # Ubuntu 24.04 blocks the unprivileged user namespaces BitBake uses.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo mkdir -p /mnt/build && sudo chown "$USER" /mnt/build
+          df -h / /mnt
+      - name: Unpack the x86_64 store
+        run: |
+          mkdir -p /mnt/build/x64
+          tar xzf dist/*-x86_64-linux-gnu.tar.gz -C /mnt/build/x64 --strip-components 1
+      - name: Build core-image-minimal for qemuarm64 (Poky scarthgap)
+        env:
+          BUILD: /mnt/build
+          LANG: en_US.UTF-8
+        run: TARBALL=$(ls dist/*-aarch64-linux-gnu.tar.gz) scripts/yocto-image.sh
+      - name: Boot it and load the probes on its arm64 kernel
+        env:
+          STORE_BIN: /mnt/build/x64/bin/edge-store
+        run: scripts/image-test.sh yocto /mnt/build/yocto-qemuarm64/tmp/deploy/images/qemuarm64
