@@ -2,9 +2,24 @@
 
 The store serves everything on one port (`--listen`, default `0.0.0.0:7070`): agent ingest, the read API, the over-the-air endpoints, Prometheus metrics and the web UI. With `--tls-cert` and `--tls-key` the same routes are served over HTTPS and WSS.
 
-Gateway ids in paths are 16 hex digits (`00c0ffee00000002`). Log indices are global and never change: retention removes the oldest events, but the remaining ones keep their indices, and every gateway response carries `first_index`, the oldest index still stored. Requests for earlier indices are clamped to it. Errors are plain-text bodies with a 4xx or 5xx status.
+Gateway ids in paths are 16 hex digits (`00c0ffee00000002`). Log indices are global and never change: retention removes the oldest events, but the remaining ones keep their indices, and every gateway response carries `first_index`, the oldest index still stored. Requests for earlier indices are clamped to it. Errors carry a 4xx or 5xx status and a JSON body `{"error": "..."}`.
 
-The read API has no authentication of its own: put the store behind a reverse proxy with authentication, or on a network only operators can reach (see [Security](security.md)).
+## Authentication
+
+With `--auth` (see [Security](security.md#sign-in-for-the-ui-and-api)) every route except agent ingest, the agent side of over-the-air updates and the sign-in itself needs either a session cookie from `/login` or an API token:
+
+```sh
+curl -H "Authorization: Bearer $EDGE_TOKEN" https://twin.example.internal:7070/api/gateways
+```
+
+Without credentials the API answers `401` with `WWW-Authenticate: Bearer` and `{"error": "sign in required"}`, and the UI page redirects to `/login`. A `viewer` calling an endpoint that changes something gets `403`. Without `--auth` the store is open and these checks are skipped.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /login` | Sign-in form |
+| `POST /login` | Form fields `name` and `password`; sets the `edge_session` cookie and redirects to `/`, or back to `/login?error=1` |
+| `POST /logout` | Clears the cookie |
+| `GET /api/me` | `{"auth": true, "user": "ana", "role": "operator", "via": "session"}`, or `{"auth": false}` without `--auth` |
 
 ## Overview
 

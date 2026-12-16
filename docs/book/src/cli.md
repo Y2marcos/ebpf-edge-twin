@@ -1,6 +1,6 @@
 # Command-line tools
 
-Three binaries ship in the release tarballs and the Docker image. The text below is their `--help` output.
+Four binaries ship in the release tarballs and the Docker image. The text below is their `--help` output.
 
 ## edge-store
 
@@ -48,6 +48,10 @@ Options:
           Alert notifications (Slack, webhooks, email): a TOML file, see deploy/alerts.example.toml
       --ota-dir <OTA_DIR>
           Serve over-the-air bundles (probes and rules) published here with `edge-ota publish`
+      --auth <AUTH>
+          Users and API tokens for the web UI and the read API (TOML, see deploy/auth.example.toml; make entries with edge-auth). Without it, anyone who can reach the store can read everything
+      --secure-cookie
+          Mark session cookies Secure. Implied by --tls-cert; set it when a TLS reverse proxy serves the store
       --maintain-secs <MAINTAIN_SECS>
           How often packing and retention run, in seconds [default: 10]
   -h, --help
@@ -154,6 +158,30 @@ Options:
       --dir <DIR>                The store's --ota-dir
       --public-key <PUBLIC_KEY>  Public key file from `keygen` (.pub): check every bundle's signature
   -h, --help                     Print help
+```
+
+## edge-auth
+
+Makes entries for the `--auth` file. Both commands print a TOML block to standard output, to append to the file; the store picks up the change within five seconds.
+
+```text
+Make users and API tokens for edge-store --auth
+
+Usage: edge-auth <COMMAND>
+
+Commands:
+  user   A user who signs in to the web UI. The password is read from stdin (one line; at a terminal, typed twice)
+  token  An API token for scripts and Prometheus (Authorization: Bearer)
+```
+
+Both take `--role viewer` (the default: the UI, the read API, counterfactual replays, `/metrics`) or `--role operator` (also actions with side effects, such as test notifications). Passwords must be at least 10 characters.
+
+```sh
+$ edge-auth user ana --role operator >> /etc/edge-store/auth.toml
+Password for ana:
+Again:
+$ edge-auth token grafana >> /etc/edge-store/auth.toml
+Token (shown once, give it to the client): et_c9fc41d0...
 ```
 
 ## Scripts

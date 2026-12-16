@@ -25,6 +25,30 @@ edge-store --data /var/lib/edge-store --tokens /etc/edge-store/tokens \
 
 MQTT-SN traffic is authenticated and tamper-proof through the signatures, but not encrypted. Use `wss://` where confidentiality matters.
 
+## Sign-in for the UI and API
+
+Start the store with `--auth <file>` and every page and API call needs a signed-in user or an API token. Without it the store is open to anyone who can reach it and logs a warning at start.
+
+```sh
+edge-auth user ana --role operator  >> /etc/edge-store/auth.toml   # asks for the password twice
+edge-auth token grafana --role viewer >> /etc/edge-store/auth.toml # prints the token once, on stderr
+edge-store --data /var/lib/edge-store --auth /etc/edge-store/auth.toml \
+    --tls-cert /etc/edge-store/cert.pem --tls-key /etc/edge-store/key.pem ...
+```
+
+- **Users** sign in on `/login` with a name and password. Passwords are stored as Argon2id hashes (PHC strings, made by `edge-auth`). A successful sign-in sets an `edge_session` cookie: `HttpOnly`, `SameSite=Strict`, `Secure` when the store serves TLS (or with `--secure-cookie` behind an HTTPS proxy), valid for `session_hours` (12 by default). The cookie carries the user, the role and an expiry, signed with HMAC-SHA256 under a key kept in `<data>/auth.key` (created on first start, mode 0600). Sign-out (`POST /logout`) clears it; deleting `auth.key` signs everyone out.
+- **API tokens** are for scripts, Prometheus and Grafana: `Authorization: Bearer et_...`. The file keeps only their SHA-256, so a leaked file does not leak tokens.
+- **Roles**: `viewer` reads everything (the UI, the read API, `/metrics`) and may run counterfactual replays, which change nothing. `operator` may also call endpoints with side effects, such as `POST /api/notify/test`. Any other `POST` from a viewer is refused with 403.
+- **Agents are not affected**: ingest (`/ingest`, `/api/ingest`) and the agent side of over-the-air updates (`/api/ota/{gw}/...`, `/api/ota/files/...`) stay open to gateways, which authenticate every batch and report with their own gateway token (`--tokens`). The operator overview `GET /api/ota` needs a sign-in.
+
+The file is re-read within five seconds of a change, so users and tokens can be added or revoked without a restart. A session is bound to the user's current password hash and role: changing either, or removing the user, ends that user's existing sessions. Five wrong passwords for one name lock that name out for a minute; unknown names take as long to refuse as known ones. Requests that change something with a session cookie must come from the store's own origin (an `Origin` header naming another host is refused), on top of `SameSite=Strict`.
+
+Without TLS, passwords and session cookies cross the network in clear: serve the store with `--tls-cert`/`--tls-key` or behind an HTTPS reverse proxy. The sample file is `deploy/auth.example.toml`:
+
+```toml
+{{#include ../../../deploy/auth.example.toml}}
+```
+
 ## Over-the-air updates
 
 Rule and probe bundles are signed offline with an Ed25519 key that never goes near the store, and every agent pins the public key. The store only serves bundles; a compromised store or network cannot make an agent load probes or rules that were not signed with that key, cannot roll a gateway back to an older bundle, and cannot swap a probe object after signing (each file's SHA-256 is in the signed manifest). Agents sign their status reports with their uplink token. Details in [Over-the-air updates](ota.md#security-model).
@@ -37,7 +61,7 @@ Webhook notifications are signed with HMAC-SHA256 when the sink has a `secret` (
 
 ## Threat model
 
-The read API and the UI have no login of their own: anyone who can reach the store can read every gateway's data, run counterfactual replays and send test notifications. Run the store behind a reverse proxy with authentication, or on a network only operators can reach.
+Without `--auth`, anyone who can reach the store can read every gateway's data, run counterfactual replays and send test notifications. With it, only signed-in users and API tokens can, within their role.
 
 | Threat | Protection |
 |---|---|
@@ -49,5 +73,7 @@ The read API and the UI have no login of their own: anyone who can reach the sto
 | Rollback to an old, vulnerable bundle | Agents only apply versions newer than the one they run |
 | Forged over-the-air status reports | Reports are signed with the gateway's token |
 | Forged alert webhooks | HMAC signature on every webhook with a secret |
-| Unauthorised reads of the UI and API | Not handled by the store: use a reverse proxy with authentication |
+| Unauthorised reads of the UI and API | `--auth`: users with Argon2id passwords, signed session cookies, hashed API tokens, viewer and operator roles |
+| Password guessing | Five failures lock a name out for a minute; Argon2id makes offline guessing slow |
+| Cross-site requests riding on a session | `SameSite=Strict` cookies and an `Origin` check on every request that changes something |
 

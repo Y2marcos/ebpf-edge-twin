@@ -30,6 +30,8 @@ pub struct Store {
     notifier: Option<crate::notify::Notifier>,
     ota: Option<crate::ota::OtaRepo>,
     ota_status: Mutex<crate::ota::OtaStatus>,
+    /// Sign-in for the UI and read API (`--auth`); open when `None`.
+    auth: Option<Arc<crate::auth::Auth>>,
 }
 
 /// Store-wide counters for /metrics.
@@ -199,8 +201,19 @@ impl Store {
             notifier: None,
             ota: None,
             ota_status: Mutex::new(crate::ota::OtaStatus::open(&root)),
+            auth: None,
             root,
         })
+    }
+
+    /// Require sign-in for the UI and the read API.
+    pub fn with_auth(mut self, auth: crate::auth::Auth) -> Self {
+        self.auth = Some(Arc::new(auth));
+        self
+    }
+
+    pub fn auth(&self) -> Option<&Arc<crate::auth::Auth>> {
+        self.auth.as_ref()
     }
 
     /// Serve over-the-air bundles from this directory.
@@ -380,7 +393,131 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/api/ota/{gw}/status", post(ota_report))
         .route("/api/ota/files/{version}/{file}", get(ota_file))
         .route("/api/notify/test", post(notify_test))
+        .route("/login", get(login_page).post(login_submit))
+        .route("/logout", post(logout))
+        .route("/api/me", get(me))
+        .layer(axum::middleware::from_fn_with_state(store.clone(), require_login))
         .with_state(store)
+}
+
+/// Routes that agents use (authenticated with gateway tokens) or that lead
+/// to the sign-in itself.
+fn open_route(path: &str) -> bool {
+    matches!(path, "/login" | "/logout" | "/ingest" | "/api/ingest") || path.starts_with("/api/ota/")
+}
+
+/// Actions with side effects need the operator role; everything else,
+/// including counterfactual replays (they change nothing), is for viewers.
+fn needs_operator(method: &axum::http::Method, path: &str) -> bool {
+    method != axum::http::Method::GET
+        && method != axum::http::Method::HEAD
+        && !(path.starts_with("/api/gateways/") && path.ends_with("/counterfactual"))
+}
+
+async fn require_login(
+    State(s): State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::header;
+    let Some(auth) = s.auth.clone() else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path().to_string();
+    if open_route(&path) {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let principal = match headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        Some(v) => v.strip_prefix("Bearer ").and_then(|t| auth.token(t.trim())),
+        None => headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|c| crate::auth::cookie_value(c, crate::auth::COOKIE))
+            .and_then(|v| auth.session(v)),
+    };
+    let Some(p) = principal else {
+        let wants_html = path == "/"
+            || headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/html"));
+        if wants_html && req.method() == axum::http::Method::GET {
+            return axum::response::Redirect::to("/login").into_response();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({ "error": "sign in required" })),
+        )
+            .into_response();
+    };
+    // Cookies ride along on cross-site requests; refuse those that change
+    // something (SameSite=Strict already stops modern browsers).
+    if p.via == "session" && req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            if origin.split_once("://").map(|(_, h)| h) != Some(host) {
+                return ApiError(StatusCode::FORBIDDEN, "cross-site request refused".into()).into_response();
+            }
+        }
+    }
+    if needs_operator(req.method(), &path) && p.role < crate::auth::Role::Operator {
+        return ApiError(StatusCode::FORBIDDEN, format!("{} needs the operator role", path)).into_response();
+    }
+    req.extensions_mut().insert(p);
+    next.run(req).await
+}
+
+const LOGIN_HTML: &str = include_str!("login.html");
+
+async fn login_page(State(s): State<AppState>, Query(q): Query<BTreeMap<String, String>>) -> Response {
+    if s.auth.is_none() {
+        return axum::response::Redirect::to("/").into_response();
+    }
+    let msg = if q.contains_key("error") { "Wrong name or password, or too many attempts. Try again in a minute." } else { "" };
+    Html(LOGIN_HTML.replace("{{error}}", msg)).into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    name: String,
+    password: String,
+}
+
+async fn login_submit(State(s): State<AppState>, axum::Form(f): axum::Form<LoginForm>) -> Response {
+    use axum::http::header;
+    let Some(auth) = s.auth.clone() else {
+        return axum::response::Redirect::to("/").into_response();
+    };
+    let a = auth.clone();
+    let name = f.name.trim().to_string();
+    let res = tokio::task::spawn_blocking(move || a.login(&name, &f.password)).await;
+    match res {
+        Ok(Ok(p)) => {
+            tracing::info!(user = p.name, role = p.role.as_str(), "signed in");
+            ([(header::SET_COOKIE, auth.session_cookie(&p))], axum::response::Redirect::to("/")).into_response()
+        }
+        Ok(Err(why)) => {
+            tracing::warn!(user = f.name.trim(), "sign-in refused: {why}");
+            axum::response::Redirect::to("/login?error=1").into_response()
+        }
+        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn logout(State(s): State<AppState>) -> Response {
+    match &s.auth {
+        Some(a) => ([(axum::http::header::SET_COOKIE, a.clear_cookie())], axum::response::Redirect::to("/login")).into_response(),
+        None => axum::response::Redirect::to("/").into_response(),
+    }
+}
+
+/// Who is signed in (`auth: false` when the store runs without `--auth`).
+async fn me(State(s): State<AppState>, p: Option<axum::Extension<crate::auth::Principal>>) -> Json<serde_json::Value> {
+    Json(match (&s.auth, p) {
+        (None, _) => serde_json::json!({ "auth": false }),
+        (Some(_), Some(axum::Extension(p))) => serde_json::json!({ "auth": true, "user": p.name, "role": p.role, "via": p.via }),
+        (Some(_), None) => serde_json::json!({ "auth": true }),
+    })
 }
 
 struct ApiError(StatusCode, String);

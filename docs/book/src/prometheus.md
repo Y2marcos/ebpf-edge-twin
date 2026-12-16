@@ -2,6 +2,18 @@
 
 `GET /metrics` on the store exposes the store's ingest counters and, for every gateway, the size of its log, the losses its agent reports, alert totals, disk use and retention. Every per-gateway metric has a `gateway` label with the 16-digit id.
 
+When the store runs with `--auth`, give Prometheus a viewer token (`edge-auth token prometheus`):
+
+```yaml
+scrape_configs:
+  - job_name: edge-store
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/edge-store.token
+    static_configs:
+      - targets: ["twin.example.internal:7070"]
+```
+
 ## Store
 
 | Metric | Type | Meaning |

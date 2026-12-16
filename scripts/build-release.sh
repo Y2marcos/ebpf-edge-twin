@@ -34,10 +34,10 @@ for arch in $TARGETS; do
   stage="$DIST/$name"
   rm -rf "$stage"
   mkdir -p "$stage/bin" "$stage/lib/edge-agent" "$stage/etc/edge-agent" "$stage/etc/edge-twin" "$stage/systemd"
-  cp "target/$triple/release/edge-agent" "target/$triple/release/edge-store" "target/$triple/release/edge-ota" "$stage/bin/"
+  cp "target/$triple/release/edge-agent" "target/$triple/release/edge-store" "target/$triple/release/edge-ota" "target/$triple/release/edge-auth" "$stage/bin/"
   cp probes/target/bpfel-unknown-none/release/edge-probes "$stage/lib/edge-agent/edge-probes"
   cp deploy/agent.toml "$stage/etc/edge-agent/agent.toml"
-  cp deploy/twin/gateway.dbc deploy/twin/rules.json "$stage/etc/edge-twin/"
+  cp deploy/twin/gateway.dbc deploy/twin/rules.json deploy/alerts.example.toml deploy/auth.example.toml "$stage/etc/edge-twin/"
   cp deploy/systemd/*.service "$stage/systemd/"
   cp deploy/kernel/bpf.config LICENSE "$stage/"
   cat > "$stage/INSTALL.txt" <<EOF
@@ -55,8 +55,12 @@ classifiers, CAN). The eBPF object is built for $arch: syscall numbers and
 pt_regs layout differ between architectures.
 
 Store:
-  install -m 755 bin/edge-store /usr/bin/
+  install -m 755 bin/edge-store bin/edge-auth bin/edge-ota /usr/bin/
   install -m 644 systemd/edge-store.service /etc/systemd/system/
+
+Sign-in for the web UI and API: create users with "edge-auth user <name>
+--role operator", collect them in a file like etc/edge-twin/auth.example.toml
+and start the store with --auth <file> (behind TLS: --tls-cert/--tls-key).
 EOF
   tar -C "$DIST" -czf "$DIST/$name.tar.gz" "$name"
   rm -rf "$stage"

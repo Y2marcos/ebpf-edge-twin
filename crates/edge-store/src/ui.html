@@ -15,6 +15,8 @@
   body { margin: 0; background: var(--bg); color: var(--text); }
   header { display: flex; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
   header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  #who { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  #who form { margin: 0; }
   select, input, button, textarea { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; padding: 4px 8px; }
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
@@ -108,6 +110,7 @@
   <span class="stat">shed <b id="m-shed">-</b></span>
   <span class="stat">late <b id="m-late">-</b></span>
   <span class="stat">sync p99 <b id="m-sync">-</b></span>
+  <span id="who" class="stat" hidden></span>
 </header>
 <div id="tip" hidden></div>
 <main id="view-fleet" class="view" hidden>
@@ -175,6 +178,7 @@ function table(head, rows, opts = {}) {
 }
 async function api(path, init) {
   const r = await fetch(path, init);
+  if (r.status === 401) { location.href = "/login"; throw new Error("sign in required"); }
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -590,6 +594,14 @@ document.querySelectorAll("nav [data-view]").forEach((b) => b.onclick = () => se
   tick().then(() => openLink(m));
 }
 setInterval(() => { if (view === "fleet") renderFleet().catch(console.error); else if (live) tick(); }, 1000);
+
+// Signed-in user, when the store runs with --auth.
+api("/api/me").then((m) => {
+  if (!m.auth || !m.user) return;
+  const w = document.getElementById("who");
+  w.innerHTML = `<span><b>${esc(m.user)}</b> ${esc(m.role)}</span><form method="post" action="/logout"><button>Sign out</button></form>`;
+  w.hidden = false;
+}).catch(() => {});
 </script>
 </body>
 </html>

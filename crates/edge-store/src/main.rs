@@ -68,6 +68,15 @@ struct Args {
     /// `edge-ota publish`.
     #[arg(long)]
     ota_dir: Option<PathBuf>,
+    /// Users and API tokens for the web UI and the read API (TOML, see
+    /// deploy/auth.example.toml; make entries with edge-auth). Without it,
+    /// anyone who can reach the store can read everything.
+    #[arg(long)]
+    auth: Option<PathBuf>,
+    /// Mark session cookies Secure. Implied by --tls-cert; set it when a TLS
+    /// reverse proxy serves the store.
+    #[arg(long)]
+    secure_cookie: bool,
     /// How often packing and retention run, in seconds.
     #[arg(long, default_value_t = 10)]
     maintain_secs: u64,
@@ -121,7 +130,30 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(sinks = cfg.sinks.len(), "alert notifications enabled");
         store = store.with_notifier(edge_store::notify::Notifier::start(cfg));
     }
+    match &args.auth {
+        Some(p) => {
+            let tls = args.tls_cert.is_some();
+            let auth = edge_store::auth::Auth::load(p, &args.data, tls || args.secure_cookie)?;
+            tracing::info!(file = %p.display(), "sign-in required for the UI and the read API");
+            if !tls && !args.secure_cookie {
+                tracing::warn!("--auth without --tls-cert: passwords and session cookies cross the network in clear unless a TLS proxy is in front (then add --secure-cookie)");
+            }
+            store = store.with_auth(auth);
+        }
+        None => tracing::warn!("no --auth file: the UI and the read API are open to anyone who can reach the store"),
+    }
     let store = Arc::new(store);
+
+    if let Some(auth) = store.auth().cloned() {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                let a = auth.clone();
+                let _ = tokio::task::spawn_blocking(move || a.reload_if_changed()).await;
+            }
+        });
+    }
 
     let flusher = store.clone();
     tokio::spawn(async move {

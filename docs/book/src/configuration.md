@@ -37,6 +37,7 @@ edge-store --data /var/lib/edge-store --listen 0.0.0.0:7070 \
     --dbc /etc/edge-twin/gateway.dbc --rules /etc/edge-twin/rules.json \
     --retain-bytes 20G --retain-for 90d \
     --alerts /etc/edge-twin/alerts.toml \
+    --auth /etc/edge-twin/auth.toml \
     --ota-dir /var/lib/edge-store/ota
 ```
 
@@ -58,6 +59,10 @@ One `<gateway id> <token>` per line; `#` starts a comment. Generate tokens with 
 ### Alerts file
 
 See [Alert notifications](alerting.md) for the full reference and `deploy/alerts.example.toml` for a sample with Slack, a webhook and email.
+
+### Users file
+
+Users and API tokens for the web UI and the read API, made with `edge-auth`. See [Security](security.md#sign-in-for-the-ui-and-api) for roles and the sample in `deploy/auth.example.toml`. Without `--auth` the UI and API are open to anyone who can reach the store.
 
 ## Twin: DBC and rules
 

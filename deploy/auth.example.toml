@@ -1,0 +1,50 @@
+# Sign-in for the edge-store web UI and API: edge-store --auth /etc/edge-twin/auth.toml
+#
+# Without --auth the store is open to anyone who can reach it. With it,
+# every page and API call needs a signed-in user (browser session cookie)
+# or an API token (Authorization: Bearer <token>). Agents keep using their
+# gateway tokens (--tokens) for ingest and over-the-air updates.
+#
+# Make entries with edge-auth (the hashes below are placeholders for
+# passwords and tokens nobody knows; replace them with your own):
+#
+#   edge-auth user ana --role operator      # asks for the password twice
+#   edge-auth token grafana --role viewer   # prints the token once, on stderr
+#
+# Roles:
+#   viewer    the UI, the read API, /metrics, counterfactual replays
+#   operator  also everything that changes or sends something
+#             (POST /api/notify/test and future admin actions)
+#
+# The file is re-read within a few seconds of a change, so users and tokens
+# can be added or revoked without a restart. Changing a user's password or
+# role signs out that user's existing sessions. Sessions are signed with a
+# key kept in <data>/auth.key; deleting that file signs everyone out.
+#
+# Serve the store over TLS (--tls-cert/--tls-key) or behind an HTTPS proxy
+# (then pass --secure-cookie) so passwords and cookies are not sent in clear.
+
+# How long a sign-in lasts.
+session_hours = 12
+
+[[user]]
+name = "ana"
+role = "operator"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$r7UconwcQr/NKtBcdDyVPA$w45x6Snbtom4b6VX7gbcHohdAi66UubIXmS7l23utDw"
+
+[[user]]
+name = "vic"
+role = "viewer"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$Ggqu6mkifCkered1QodaeA$8Kwu8yAXsQHqrInr0iTZdopmE6cIRLM7nH35C8aeTg4"
+
+# Prometheus or Grafana reading /metrics and the API.
+[[token]]
+name = "grafana"
+role = "viewer"
+hash = "sha256:0f3ed1697661247db51613007d867f5e81c8aeb72da9ec0250eb841f6a25aecf"
+
+# A deploy script that may send test notifications.
+[[token]]
+name = "ci-deploy"
+role = "operator"
+hash = "sha256:0b67ce2cde92388ccc791a46e2472cc78e00a449e152fb4c63118db2eb20146b"
