@@ -28,7 +28,7 @@ name = "ops-slack"
 kind = "slack"
 url = "${SLACK_WEBHOOK_URL}"
 # Optional filters: alert tags and gateway ids. Tags: syscall, connect_denied,
-# drop_burst, drop_spike, signal_out_of_range, signal_anomaly, can_timeout,
+# drop_burst, drop_spike, signal_out_of_range, signal_anomaly, correlation_break, can_timeout,
 # can_rate, sequence_gap, kernel_loss.
 exclude_tags = ["syscall"]
 max_per_minute = 20

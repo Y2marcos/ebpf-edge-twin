@@ -238,6 +238,19 @@ fn learned_baselines_catch_what_fixed_limits_miss() {
     let spike = first("drop_spike", "if 2").expect("drop spike");
     assert!(spike >= inc.drop_burst_at_ns && spike < inc.drop_burst_at_ns + 10_000_000, "{}", at(spike));
 
+    // The rear-right wheel sensor sticks: its value stays well inside its
+    // range and its own learned spread (the speed sweeps 30 to 50 km/h), so
+    // only the comparison with the other three wheels catches it.
+    let stuck = first("correlation_break", "WheelSpeeds.RR").expect("stuck wheel");
+    assert!(stuck > inc.stuck_wheel_at_ns && stuck < inc.stuck_wheel_at_ns + 1_500_000_000, "{}", at(stuck));
+    let breaks: Vec<_> = alerts.iter().filter(|a| a.kind.tag() == "correlation_break").map(|a| a.kind.subject()).collect();
+    assert_eq!(breaks, ["WheelSpeeds.RR vs peers"], "the healthy wheels and the other messages stay quiet");
+    let rr = alerts.iter().find(|a| a.kind.tag() == "correlation_break").unwrap();
+    let onset = rr.onset.expect("onset").timestamp_ns - start;
+    assert!(onset >= inc.stuck_wheel_at_ns && onset < stuck, "onset {} alert {}", at(onset), at(stuck));
+    println!("{:?}", edge_twin::describe(rr, 0));
+    assert!(edge_twin::describe(rr, 0).1.contains("its peers (FL, FR, RL)"), "{:?}", edge_twin::describe(rr, 0));
+
     // Nothing else: steady traffic and the random ids raise no anomalies,
     // and each incident is reported once.
     let learned = ["signal_anomaly", "can_rate", "drop_spike"];

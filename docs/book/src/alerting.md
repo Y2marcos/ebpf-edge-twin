@@ -33,7 +33,7 @@ A TOML file with a few global settings and one `[[sink]]` table per destination.
 | `retry_delay_ms` | all | First retry delay, default 2,000; it grows fourfold after each failed attempt and starts over after a success |
 | `max_retry_delay_secs` | all | Longest delay between attempts, default 300 |
 
-Alert tags: `syscall`, `connect_denied`, `drop_burst`, `drop_spike`, `signal_out_of_range`, `signal_anomaly`, `can_timeout`, `can_rate`, `sequence_gap`, `kernel_loss`.
+Alert tags: `syscall`, `connect_denied`, `drop_burst`, `drop_spike`, `signal_out_of_range`, `signal_anomaly`, `correlation_break`, `can_timeout`, `can_rate`, `sequence_gap`, `kernel_loss`.
 
 ## How alerts flow
 

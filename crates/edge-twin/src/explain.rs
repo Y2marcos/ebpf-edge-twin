@@ -42,7 +42,7 @@ fn related(a: &Alert, b: &Alert) -> bool {
     if a.kind.entity() == b.kind.entity() {
         return true;
     }
-    let is_signal = |x: &Alert| matches!(x.kind.tag(), "signal_out_of_range" | "signal_anomaly");
+    let is_signal = |x: &Alert| matches!(x.kind.tag(), "signal_out_of_range" | "signal_anomaly" | "correlation_break");
     match (a.kind.can_key(), b.kind.can_key()) {
         (Some(ka), Some(kb)) if ka == kb && is_signal(a) != is_signal(b) => {
             a.start().timestamp_ns.abs_diff(b.start().timestamp_ns) <= CAN_LINK_NS

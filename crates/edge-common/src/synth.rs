@@ -43,6 +43,9 @@ pub struct Incident {
     /// real ones, one per CAN slot, for `spoof_ns`.
     pub spoof_at_ns: u64,
     pub spoof_ns: u64,
+    /// The rear-right wheel speed sensor sticks at its last reading from
+    /// here on, while the other three keep following the vehicle.
+    pub stuck_wheel_at_ns: u64,
 }
 
 impl Incident {
@@ -57,6 +60,7 @@ impl Incident {
             intrusion_at_ns: span_ns * 7 / 10,
             spoof_at_ns: span_ns * 4 / 5,
             spoof_ns: 1_000_000_000,
+            stuck_wheel_at_ns: span_ns * 9 / 10,
         }
     }
 }
@@ -107,6 +111,8 @@ pub struct Synth {
     intrusion_done: bool,
     /// Payload of the last genuine EngineData frame (the spoofer copies it).
     last_engine: [u8; 8],
+    /// Raw reading the stuck rear-right wheel sensor repeats.
+    stuck_rr: Option<u16>,
 }
 
 /// CAN ids used by the generator (match `deploy/twin/gateway.dbc`).
@@ -130,6 +136,7 @@ impl Synth {
             burst_fired: false,
             intrusion_done: false,
             last_engine: [0; 8],
+            stuck_rr: None,
         }
     }
 
@@ -180,8 +187,16 @@ impl Synth {
                     }
                 }
                 e.code = ID_WHEELS;
+                // Vehicle speed follows engine speed (fixed gear): 40 km/h
+                // at 3,000 rpm, so the four wheels move together.
+                let rpm = 3000.0 + 800.0 * ((n as f64) / 5000.0).sin();
+                let base = (rpm * 4000.0 / 3000.0) as u16 - 10; // 0.01 km/h
+                let stuck = self.cfg.incident.as_ref().is_some_and(|inc| rel >= inc.stuck_wheel_at_ns);
                 for w in 0..4 {
-                    let v = 1200u16 + self.rng.below(20) as u16;
+                    let mut v = base + self.rng.below(20) as u16;
+                    if w == 3 && stuck {
+                        v = *self.stuck_rr.get_or_insert(v);
+                    }
                     e.payload[w * 2..w * 2 + 2].copy_from_slice(&v.to_le_bytes());
                 }
             }

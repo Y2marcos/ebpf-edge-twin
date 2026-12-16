@@ -67,6 +67,17 @@ pub fn describe(alert: &Alert, arch: u8) -> (String, String) {
                 (value - mean).abs() / std
             ),
         ),
+        AlertKind::CorrelationBreak { signal, value, expected, std, peers, .. } => (
+            "Signals disagree".into(),
+            format!(
+                "{signal} = {}, its peers ({}) say {} +- {} ({:.1} sigma)",
+                num(*value),
+                peers.join(", "),
+                num(*expected),
+                num(*std),
+                (value - expected).abs() / std
+            ),
+        ),
         AlertKind::CanRate { can_key, frames, expected, window_ns, high } => (
             if *high { "CAN id flooding" } else { "CAN id quiet" }.into(),
             format!(
@@ -89,6 +100,7 @@ pub fn onset_text(alert: &Alert) -> String {
         AlertKind::SignalOutOfRange { signal, .. } | AlertKind::SignalAnomaly { signal, .. } => {
             format!("{signal} first moved away from its usual values")
         }
+        AlertKind::CorrelationBreak { signal, .. } => format!("{signal} first drifted away from its peers"),
         AlertKind::CanRate { can_key, high: true, .. } => {
             format!("{} started arriving faster than usual", can_name(*can_key))
         }

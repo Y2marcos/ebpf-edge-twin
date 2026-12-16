@@ -195,6 +195,7 @@ function alertText(a) {
     case "SequenceGap": return ["Missing sequence ids", `${v.missing} events shed or lost after the kernel`];
     case "KernelLoss": return ["Kernel ring buffer full", `${fmtN(v.lost)} events could not be reserved`];
     case "SignalAnomaly": return ["Signal anomaly", `${esc(v.signal)} = ${num(v.value)}, usually ${num(v.mean)} ± ${num(v.std)} (${num(Math.abs(v.value - v.mean) / v.std)} σ)`];
+    case "CorrelationBreak": return ["Signals disagree", `${esc(v.signal)} = ${num(v.value)}, its peers (${v.peers.map(esc).join(", ")}) say ${num(v.expected)} ± ${num(v.std)} (${num(Math.abs(v.value - v.expected) / v.std)} σ)`];
     case "CanRate": return [v.high ? "CAN id flooding" : "CAN id quiet", `${canKey(v.can_key)}: ${fmtN(v.frames)} frames in ${(v.window_ns / 1e9).toFixed(1)} s, usually ${fmtN(Math.round(v.expected))}`];
     case "DropSpike": return ["Drop spike", `if ${v.ifindex}: ${fmtN(v.drops)} drops in ${(v.window_ns / 1e9).toFixed(1)} s, usually ${num(v.expected)}`];
   }
@@ -204,7 +205,7 @@ const num = (x) => Math.abs(x) >= 100 ? Math.round(x).toLocaleString() : Number(
 // Timeline lanes. Fixed-limit rules draw as bars, learned-baseline anomalies as diamonds.
 const LANES = [
   {name: "Security", color: "#e5484d", tags: {Syscall: 0, ConnectDenied: 0}},
-  {name: "Signals", color: "#f2b84b", tags: {SignalOutOfRange: 0, SignalAnomaly: 1}},
+  {name: "Signals", color: "#f2b84b", tags: {SignalOutOfRange: 0, SignalAnomaly: 1, CorrelationBreak: 1}},
   {name: "CAN bus", color: "#a58bff", tags: {CanTimeout: 0, CanRate: 1}},
   {name: "Drops", color: "#3fc1c9", tags: {DropBurst: 0, DropSpike: 1}},
   {name: "Data loss", color: "#d16ba5", tags: {SequenceGap: 0, KernelLoss: 0}},
@@ -220,6 +221,7 @@ function onsetText(a) {
   const t = Object.keys(a.kind)[0], v = a.kind[t];
   switch (t) {
     case "SignalOutOfRange": case "SignalAnomaly": return `${esc(v.signal)} first moved away from its usual values`;
+    case "CorrelationBreak": return `${esc(v.signal)} first drifted away from its peers`;
     case "CanRate": return v.high ? `${canKey(v.can_key)} started arriving faster than usual` : `last frame from ${canKey(v.can_key)} before it went quiet`;
     case "CanTimeout": return `last frame from ${canKey(v.can_key)} before it went silent`;
     case "DropBurst": case "DropSpike": return `first drop of the burst on if ${v.ifindex}`;

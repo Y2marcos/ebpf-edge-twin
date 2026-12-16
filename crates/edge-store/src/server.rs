@@ -1039,6 +1039,7 @@ async fn fleet(State(s): State<AppState>) -> Result<Json<Vec<FleetGateway>>, Api
             let mut active = Vec::new();
             active.extend(d.signals_out_of_range.iter().map(|s| format!("{s} out of range")));
             active.extend(d.signals_anomalous.iter().map(|s| format!("{s} anomalous")));
+            active.extend(d.correlations.iter().filter(|(_, c)| c.flagged).map(|(s, _)| format!("{s} disagrees with its peers")));
             active.extend(d.can_timed_out.iter().map(|k| format!("CAN {} silent", can_key_name(*k))));
             for (k, r) in &d.can_rates {
                 if r.high {

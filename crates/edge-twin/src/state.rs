@@ -173,6 +173,20 @@ pub struct Derived {
     pub proc_episodes: BTreeMap<u32, Episode>,
     /// The previous agent stats marker (losses happened after it).
     pub last_marker: Option<Onset>,
+    /// "Message.Signal" -> how far it usually sits from its peers (the other
+    /// signals of its message with the same unit).
+    #[serde(default)]
+    pub correlations: BTreeMap<String, PeerStats>,
+}
+
+/// A signal's learned distance from the median of its peers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerStats {
+    pub residual: SignalStats,
+    /// Currently flagged as disagreeing with its peers.
+    pub flagged: bool,
+    /// First sample of the current disagreement (root-cause onset).
+    pub excursion: Option<Onset>,
 }
 
 /// Where something began: a log index and its kernel time.
@@ -293,6 +307,21 @@ pub enum AlertKind {
         #[serde(default)]
         can_key: u32,
     },
+    /// A signal stopped moving with the other signals of its message that
+    /// normally track it (one wheel speed of four, one cell of a pack): its
+    /// distance from their median left the band learned for it.
+    CorrelationBreak {
+        signal: String,
+        value: f64,
+        /// What its peers say it should read (their median plus its usual offset).
+        expected: f64,
+        /// Learned spread of its distance from the peers.
+        std: f64,
+        /// The peer signals, without the message name.
+        peers: Vec<String>,
+        #[serde(default)]
+        can_key: u32,
+    },
     /// A CAN id sent far more frames than usual in one bucket (flooding or
     /// injection, `high`) or far fewer (silence).
     CanRate { can_key: u32, frames: u64, expected: f64, window_ns: u64, high: bool },
@@ -311,6 +340,7 @@ impl AlertKind {
             AlertKind::SequenceGap { .. } => "sequence_gap",
             AlertKind::KernelLoss { .. } => "kernel_loss",
             AlertKind::SignalAnomaly { .. } => "signal_anomaly",
+            AlertKind::CorrelationBreak { .. } => "correlation_break",
             AlertKind::CanRate { .. } => "can_rate",
             AlertKind::DropSpike { .. } => "drop_spike",
         }
@@ -327,6 +357,7 @@ impl AlertKind {
             AlertKind::SequenceGap { .. } => "seq".into(),
             AlertKind::KernelLoss { .. } => "ringbuf".into(),
             AlertKind::SignalAnomaly { signal, .. } => signal.clone(),
+            AlertKind::CorrelationBreak { signal, .. } => format!("{signal} vs peers"),
             AlertKind::CanRate { can_key, high, .. } => {
                 format!("0x{can_key:X} {}", if *high { "high" } else { "low" })
             }
@@ -342,7 +373,9 @@ impl AlertKind {
     pub fn entity(&self) -> String {
         match self {
             AlertKind::Syscall { pid, .. } | AlertKind::ConnectDenied { pid, .. } => format!("pid {pid}"),
-            AlertKind::SignalOutOfRange { signal, .. } | AlertKind::SignalAnomaly { signal, .. } => signal.clone(),
+            AlertKind::SignalOutOfRange { signal, .. }
+            | AlertKind::SignalAnomaly { signal, .. }
+            | AlertKind::CorrelationBreak { signal, .. } => signal.clone(),
             AlertKind::CanTimeout { can_key, .. } | AlertKind::CanRate { can_key, .. } => can_entity(*can_key),
             AlertKind::DropBurst { ifindex, .. } | AlertKind::DropSpike { ifindex, .. } => format!("if {ifindex}"),
             AlertKind::SequenceGap { .. } | AlertKind::KernelLoss { .. } => "capture pipeline".into(),
@@ -354,6 +387,7 @@ impl AlertKind {
         match self {
             AlertKind::SignalOutOfRange { can_key, .. }
             | AlertKind::SignalAnomaly { can_key, .. }
+            | AlertKind::CorrelationBreak { can_key, .. }
             | AlertKind::CanTimeout { can_key, .. }
             | AlertKind::CanRate { can_key, .. } => Some(*can_key),
             _ => None,

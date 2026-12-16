@@ -62,7 +62,7 @@ pub trait SnapshotSink {
 
 /// Bumped whenever [`TwinState`] changes shape; stores discard snapshots with
 /// another magic and rebuild them from the log.
-pub const SNAP_MAGIC: &[u8; 4] = b"TWS3";
+pub const SNAP_MAGIC: &[u8; 4] = b"TWS4";
 
 /// `magic | fnv1a(body) u64 LE | postcard(state)`.
 pub fn encode_snapshot(state: &TwinState) -> Vec<u8> {

@@ -68,6 +68,13 @@ pub struct AnomalyRule {
     /// range, so a nearly constant signal is not flagged for a tiny step.
     /// Signals with `VAL_` descriptions (enumerations) are not judged.
     pub min_std_fraction: f64,
+    /// Signals of one message with the same unit (three or more, such as
+    /// four wheel speeds) are judged against each other: a signal whose
+    /// distance from the median of its peers is this many standard
+    /// deviations from its usual distance breaks the correlation.
+    pub correlation_z: f64,
+    /// Lower bound on that standard deviation, as a fraction of the DBC range.
+    pub correlation_min_std_fraction: f64,
     /// Length of the rate buckets (frames per CAN id, drops per interface).
     pub rate_window_ns: u64,
     /// Complete buckets learned before rates are judged.
@@ -94,6 +101,8 @@ impl Default for AnomalyRule {
             onset_z: 2.0,
             signal_memory: 100_000,
             min_std_fraction: 0.01,
+            correlation_z: 6.0,
+            correlation_min_std_fraction: 0.004,
             rate_window_ns: 1_000_000_000,
             rate_warmup: 3,
             rate_memory: 60,
@@ -195,6 +204,10 @@ impl Twin {
             for st in s.derived.signal_stats.values_mut() {
                 st.since_ns = 0;
             }
+            for c in s.derived.correlations.values_mut() {
+                c.residual.since_ns = 0;
+                c.excursion = None;
+            }
             s.derived.signal_excursion.clear();
             s.derived.drop_runs.clear();
             s.derived.proc_episodes.clear();
@@ -281,6 +294,9 @@ impl Twin {
         let Some(msg) = self.dbc.message(can_key) else {
             return;
         };
+        if let Some(rule) = &self.rules.anomaly {
+            self.judge_peers(rule, s, e, index, msg, out);
+        }
         for (sig, value) in msg.decode(ev.data()) {
             let name = format!("{}.{}", msg.name, sig.name);
             if let Some(rule) = &self.rules.anomaly {
@@ -329,6 +345,101 @@ impl Twin {
             let label = sig.label(ev.data());
             if sv.label.as_deref() != label {
                 sv.label = label.map(str::to_string);
+            }
+        }
+    }
+
+    /// Judge every signal of a group (same message, same unit, plain numeric
+    /// signals with a range, at least three) against the median of the
+    /// others. The residual's mean and spread are learned like a signal's.
+    fn judge_peers(
+        &self,
+        rule: &AnomalyRule,
+        s: &mut TwinState,
+        e: &StoredEvent,
+        index: u64,
+        msg: &crate::dbc::Message,
+        out: &mut Vec<Alert>,
+    ) {
+        let candidates: Vec<(&crate::dbc::Signal, f64)> = msg
+            .decode(e.ev.data())
+            .filter(|(sig, _)| sig.values.is_empty() && sig.mux == crate::dbc::Mux::None && sig.has_range())
+            .collect();
+        if candidates.len() < 3 {
+            return;
+        }
+        // Group by unit; groups of fewer than three are not judged.
+        let mut units: Vec<&str> = candidates.iter().map(|(sig, _)| sig.unit.as_str()).collect();
+        units.sort_unstable();
+        units.dedup();
+        let ts = e.ev.timestamp_ns;
+        let here = Onset { index, timestamp_ns: ts };
+        for unit in units {
+            let group: Vec<&(&crate::dbc::Signal, f64)> = candidates.iter().filter(|(sig, _)| sig.unit == unit).collect();
+            if group.len() < 3 {
+                continue;
+            }
+            for (i, (sig, value)) in group.iter().enumerate() {
+                let mut others: Vec<f64> = group.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, (_, v))| *v).collect();
+                others.sort_by(|a, b| a.total_cmp(b));
+                let m = others.len();
+                let median = if m % 2 == 1 { others[m / 2] } else { (others[m / 2 - 1] + others[m / 2]) / 2.0 };
+                let r = value - median;
+                let name = format!("{}.{}", msg.name, sig.name);
+                let c = s.derived.correlations.entry(name.clone()).or_default();
+                let ss = &mut c.residual;
+                if !ss.warm {
+                    if ss.since_ns == 0 {
+                        ss.since_ns = ts.max(1);
+                    }
+                    ss.warm = ss.stats.n >= rule.signal_warmup && ts.saturating_sub(ss.since_ns) >= rule.signal_warmup_ns;
+                }
+                let floor = (sig.max - sig.min) * rule.correlation_min_std_fraction;
+                let sd = ss.stats.std().max(floor).max(1e-9);
+                let z = ((r - ss.stats.mean) / sd).abs();
+                if ss.warm {
+                    if z > rule.onset_z {
+                        c.excursion.get_or_insert(here);
+                    } else if z <= rule.onset_z / 2.0 && !c.flagged {
+                        c.excursion = None;
+                    }
+                }
+                if ss.warm && z > rule.correlation_z {
+                    ss.normal_since_ns = 0;
+                    if !c.flagged {
+                        c.flagged = true;
+                        out.push(Alert::new(
+                            e.key(),
+                            index,
+                            AlertKind::CorrelationBreak {
+                                signal: name,
+                                value: *value,
+                                expected: median + ss.stats.mean,
+                                std: sd,
+                                peers: group.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, (p, _))| p.name.clone()).collect(),
+                                can_key: e.ev.can_key(),
+                            },
+                            c.excursion,
+                        ));
+                    }
+                    // A broken relation must not become the new normal.
+                    continue;
+                }
+                if c.flagged {
+                    if z > rule.correlation_z / 2.0 {
+                        ss.normal_since_ns = 0;
+                        continue;
+                    }
+                    if ss.normal_since_ns == 0 {
+                        ss.normal_since_ns = ts.max(1);
+                    }
+                    if ts.saturating_sub(ss.normal_since_ns) < self.rules.signal_rearm_ns {
+                        continue;
+                    }
+                    c.flagged = false;
+                    ss.normal_since_ns = 0;
+                }
+                ss.stats.update(r, rule.signal_memory);
             }
         }
     }
