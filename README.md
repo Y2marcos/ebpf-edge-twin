@@ -1,5 +1,8 @@
 # eBPF Edge Gateway with a Time-Travel Digital Twin
 
+[![CI](https://github.com/Y2marcos/ebpf-edge-twin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Y2marcos/ebpf-edge-twin/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 An embedded Linux gateway that captures SocketCAN traffic, silent kernel packet drops and out-of-policy syscalls with eBPF, survives uplink outages with a flash-safe write-ahead log, and streams everything over WebSocket or MQTT-SN (plain or inside DTLS) to an event-sourced digital twin. The twin rebuilds the gateway's state at any past instant in a few milliseconds, learns what normal traffic looks like on each gateway and flags departures from it, including a sensor that stops agreeing with its peers, points at where each incident began, and replays recorded incidents against modified detection rules side by side with production. A fleet view shows the health, loss counters and disk use of every gateway at once. The UI and API sit behind a sign-in with viewer and operator roles. Alerts go to Slack, webhooks or email with their root-cause hint, and wait on disk while a sink is down; the store keeps each gateway within a disk budget with LZ4-packed segments; and new detection rules or eBPF probes reach the gateways over the air, signed offline, without a reflash.
 
 Everything is Rust. The kernel probes are written with [aya](https://aya-rs.dev) (`aya-ebpf`, `no_std`) and compiled to BPF bytecode on the build host, so the gateway's root filesystem needs no LLVM, clang, libbpf or kernel headers: just one agent binary, one BPF object and a kernel built with BTF.
@@ -9,6 +12,29 @@ Everything is Rust. The kernel probes are written with [aya](https://aya-rs.dev)
 Release tarballs for x86_64 and arm64 (Raspberry Pi CM4, i.MX8) are built in CI, and the repository has a Yocto layer and a Buildroot external tree for putting the agent into a board image. The gateway's monitoring overhead is measured in CI on every push: 1.3% to 2.4% of one core at 10,000 CAN frames/s, against a target of 3%.
 
 ![The UI: fleet view, one gateway's twin, scrubbing back to an incident, an alert marker, side-by-side counterfactual replay](docs/screenshots/twin-demo.gif)
+
+## System at a glance
+
+```mermaid
+flowchart LR
+  subgraph Gateway["Edge gateway"]
+    CAN["SocketCAN"] --> Probes["eBPF probes<br/>CAN · drops · syscalls"]
+    Probes --> Ring["Ring buffer"]
+    Ring --> Agent["Rust edge agent<br/>load shedding · WAL · signing"]
+  end
+
+  Agent --> Transport["WebSocket / TLS<br/>or MQTT-SN / DTLS"]
+  Transport --> Store["Event store<br/>ordered log · snapshots · retention"]
+  Store --> Twin["Digital twin<br/>time travel · anomaly detection"]
+  Twin --> UI["Fleet UI & API"]
+  Twin --> Alerts["Root-cause alerts"]
+  Signer["Offline signing key"] -. signed updates .-> Store
+  Store -. signed OTA bundles .-> Agent
+```
+
+| **1.3–2.4%** | **5.9 ms p99** | **Exactly once, in order** |
+|---|---|---|
+| Gateway CPU at 10,000 CAN frames/s | Seek across a 1M-event plain on-disk trace | Delivery over WebSocket and lossy MQTT-SN |
 
 ## Contents
 
