@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example, v0.1.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create a draft release"
+        required: true
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark the release as a prerelease"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.sha }}
+
+      - name: Determine release tag
+        id: release
+        shell: bash
+        env:
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG_INPUT: ${{ inputs.tag }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$RELEASE_TAG_INPUT"
+          else
+            tag="$RELEASE_REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must use semantic versioning (for example, v0.1.0)"
+            exit 1
+          fi
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag_version="${tag#v}"
+          tag_base=$(printf '%s' "$tag_version" | sed 's/[-+].*$//')
+          if [[ "$cargo_version" != "$tag_base" ]]; then
+            echo "::error::Tag $tag does not match Cargo.toml base version $cargo_version"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$tag_version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install release toolchain
+        run: |
+          python3 -m pip install --disable-pip-version-check ziglang cargo-zigbuild
+          curl -sSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | zstd -d | sudo tar -x -C /usr/local/bin
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user libc6-arm64-cross
+
+      - name: Build release tarballs
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: rustup default stable && scripts/build-release.sh
+
+      - name: Verify release artifacts
+        run: |
+          set -euo pipefail
+          test -f dist/SHA256SUMS
+          test -f dist/edge-twin-${{ steps.release.outputs.version }}-aarch64-linux-gnu.tar.gz
+          test -f dist/edge-twin-${{ steps.release.outputs.version }}-x86_64-linux-gnu.tar.gz
+          cd dist
+          sha256sum --check SHA256SUMS
+          for archive in *.tar.gz; do tar -tzf "$archive" >/dev/null; done
+
+      - name: Smoke test aarch64 release
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/edge-twin-aarch64
+          tar xzf "dist/edge-twin-${{ steps.release.outputs.version }}-aarch64-linux-gnu.tar.gz" \
+            -C /tmp/edge-twin-aarch64 --strip-components 1
+          file /tmp/edge-twin-aarch64/bin/edge-agent
+          qemu-aarch64 /tmp/edge-twin-aarch64/bin/edge-store \
+            --listen 127.0.0.1:7070 --data /tmp/edge-twin-aarch64/store --no-fsync &
+          store_pid=$!
+          trap 'kill "$store_pid" 2>/dev/null || true' EXIT
+          sleep 2
+          qemu-aarch64 /tmp/edge-twin-aarch64/bin/edge-agent --simulate --sim-rate 2000 --run-for 8 \
+            --gateway-id 00c0ffee000a6400 --wal-dir /tmp/edge-twin-aarch64/wal \
+            --store-url ws://127.0.0.1:7070/ingest
+          curl -sf 127.0.0.1:7070/api/gateways/00c0ffee000a6400/timeline \
+            | python3 -c 'import json,sys; t=json.load(sys.stdin); print(t["len"], "events, arch", t["arch"]); assert t["len"] > 5000 and t["arch"] == "aarch64"'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edge-twin-${{ steps.release.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+          RELEASE_DRAFT: ${{ inputs.draft }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          prerelease_flag=""
+          draft_flag=""
+          if [[ "$RELEASE_EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ "$RELEASE_PRERELEASE" == "true" ]] && prerelease_flag="--prerelease"
+            [[ "$RELEASE_DRAFT" == "true" ]] && draft_flag="--draft"
+          elif [[ "$tag" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --clobber
+          else
+            target_args=()
+            if [[ "$RELEASE_EVENT_NAME" == "workflow_dispatch" ]]; then
+              target_args=(--target "$RELEASE_TARGET_SHA")
+            fi
+            gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS \
+              --title "$tag" --generate-notes $prerelease_flag $draft_flag "${target_args[@]}"
+          fi
